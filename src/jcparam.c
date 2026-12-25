@@ -19,7 +19,210 @@
 #define JPEG_INTERNALS
 #include "jinclude.h"
 #include "jpeglib.h"
+#ifndef __SAFE_C__
 #include "jstdhuff.c"
+#endif
+
+/* The common record is the ABI prefix of jpeg_compress_struct. */
+J_UNSAFE static INLINE j_common_ptr
+jcparam_common(j_compress_ptr cinfo)
+{
+  return (j_common_ptr)cinfo;
+}
+
+#ifdef __SAFE_C__
+J_UNSAFE static INLINE j_decompress_ptr
+jcparam_decompress(j_common_ptr cinfo)
+{
+  return (j_decompress_ptr)cinfo;
+}
+
+J_UNSAFE static INLINE j_compress_ptr
+jcparam_compress(j_common_ptr cinfo)
+{
+  return (j_compress_ptr)cinfo;
+}
+#endif
+
+J_UNSAFE static INLINE jpeg_component_info *
+jcparam_components_from_void(void *p)
+{
+  /* alloc_small returned MAX_COMPONENTS component records. */
+  return (jpeg_component_info *)p;
+}
+
+J_UNSAFE static INLINE jpeg_scan_info *
+jcparam_scans_from_void(void *p)
+{
+  /* alloc_small returned script_space_size scan records. */
+  return (jpeg_scan_info *)p;
+}
+
+#ifdef __SAFE_C__
+typedef jpeg_scan_info * __bidi_indexable J_SCAN_CURSOR;
+#else
+typedef jpeg_scan_info *J_SCAN_CURSOR;
+#endif
+
+#undef ERREXIT
+#define ERREXIT(cinfo, code) \
+  ((cinfo)->err->msg_code = (code), \
+   (*(cinfo)->err->error_exit) (jcparam_common(cinfo)))
+#undef ERREXIT1
+#define ERREXIT1(cinfo, code, p1) \
+  ((cinfo)->err->msg_code = (code), \
+   (cinfo)->err->msg_parm.i[0] = (p1), \
+   (*(cinfo)->err->error_exit) (jcparam_common(cinfo)))
+#undef ERREXIT2
+#define ERREXIT2(cinfo, code, p1, p2) \
+  ((cinfo)->err->msg_code = (code), \
+   (cinfo)->err->msg_parm.i[0] = (p1), \
+   (cinfo)->err->msg_parm.i[1] = (p2), \
+   (*(cinfo)->err->error_exit) (jcparam_common(cinfo)))
+#undef ERREXIT4
+#define ERREXIT4(cinfo, code, p1, p2, p3, p4) \
+  ((cinfo)->err->msg_code = (code), \
+   (cinfo)->err->msg_parm.i[0] = (p1), \
+   (cinfo)->err->msg_parm.i[1] = (p2), \
+   (cinfo)->err->msg_parm.i[2] = (p3), \
+   (cinfo)->err->msg_parm.i[3] = (p4), \
+   (*(cinfo)->err->error_exit) (jcparam_common(cinfo)))
+
+#ifdef __SAFE_C__
+/* jstdhuff.c is included by the plain build.  This is its Safe C counterpart:
+ * the input arrays are followed only through bounded views, and the public
+ * common record is cast through the ABI-prefix helpers above. */
+LOCAL(void)
+add_huff_table(j_common_ptr cinfo, JHUFF_TBL **htblptr, const UINT8 *bits,
+               const UINT8 *val)
+{
+  JHUFF_TBL *J_NULLABLE htbl;
+  const UINT8 * __bidi_indexable bits_view;
+  const UINT8 * __bidi_indexable val_view;
+  int nsymbols, len;
+
+  if (*htblptr == NULL)
+    *htblptr = jpeg_alloc_huff_table(cinfo);
+  else if (cinfo->is_decompressor)
+    return;
+  htbl = *htblptr;
+  if (htbl == NULL)
+    J_SAFE_ABORT();
+
+  /* All callers supply the 17-byte code-length array. */
+  J_UNSAFE_BEGIN
+  bits_view = J_FORGE_BIDI(const UINT8 *, bits, 17);
+  J_UNSAFE_END;
+  memcpy(htbl->bits, bits_view, sizeof(htbl->bits));
+
+  nsymbols = 0;
+  for (len = 1; len <= 16; len++)
+    nsymbols += bits_view[len];
+  if (nsymbols < 1 || nsymbols > 256) {
+    cinfo->err->msg_code = JERR_BAD_HUFF_TABLE;
+    (*cinfo->err->error_exit)(cinfo);
+    J_SAFE_ABORT();
+  }
+
+  /* val contains exactly nsymbols entries after the counts are validated. */
+  J_UNSAFE_BEGIN
+  val_view = J_FORGE_BIDI(const UINT8 *, val, (size_t)nsymbols);
+  J_UNSAFE_END;
+  memcpy(htbl->huffval, val_view, nsymbols * sizeof(UINT8));
+  memset(&htbl->huffval[nsymbols], 0,
+         (256 - nsymbols) * sizeof(UINT8));
+  htbl->sent_table = FALSE;
+}
+
+
+LOCAL(void)
+std_huff_tables(j_common_ptr cinfo)
+{
+  JHUFF_TBL **dc_huff_tbl_ptrs, **ac_huff_tbl_ptrs;
+
+  static const UINT8 bits_dc_luminance[17] = {
+    0, 0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0
+  };
+  static const UINT8 val_dc_luminance[] = {
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11
+  };
+  static const UINT8 bits_dc_chrominance[17] = {
+    0, 0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0
+  };
+  static const UINT8 val_dc_chrominance[] = {
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11
+  };
+  static const UINT8 bits_ac_luminance[17] = {
+    0, 0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 0x7d
+  };
+  static const UINT8 val_ac_luminance[] = {
+    0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12,
+    0x21, 0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07,
+    0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xa1, 0x08,
+    0x23, 0x42, 0xb1, 0xc1, 0x15, 0x52, 0xd1, 0xf0,
+    0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0a, 0x16,
+    0x17, 0x18, 0x19, 0x1a, 0x25, 0x26, 0x27, 0x28,
+    0x29, 0x2a, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39,
+    0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49,
+    0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59,
+    0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69,
+    0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79,
+    0x7a, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89,
+    0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98,
+    0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7,
+    0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6,
+    0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5,
+    0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4,
+    0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xe1, 0xe2,
+    0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea,
+    0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8,
+    0xf9, 0xfa
+  };
+  static const UINT8 bits_ac_chrominance[17] = {
+    0, 0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 0x77
+  };
+  static const UINT8 val_ac_chrominance[] = {
+    0x00, 0x01, 0x02, 0x03, 0x11, 0x04, 0x05, 0x21,
+    0x31, 0x06, 0x12, 0x41, 0x51, 0x07, 0x61, 0x71,
+    0x13, 0x22, 0x32, 0x81, 0x08, 0x14, 0x42, 0x91,
+    0xa1, 0xb1, 0xc1, 0x09, 0x23, 0x33, 0x52, 0xf0,
+    0x15, 0x62, 0x72, 0xd1, 0x0a, 0x16, 0x24, 0x34,
+    0xe1, 0x25, 0xf1, 0x17, 0x18, 0x19, 0x1a, 0x26,
+    0x27, 0x28, 0x29, 0x2a, 0x35, 0x36, 0x37, 0x38,
+    0x39, 0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48,
+    0x49, 0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58,
+    0x59, 0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68,
+    0x69, 0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78,
+    0x79, 0x7a, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87,
+    0x88, 0x89, 0x8a, 0x92, 0x93, 0x94, 0x95, 0x96,
+    0x97, 0x98, 0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5,
+    0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4,
+    0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3,
+    0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2,
+    0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda,
+    0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9,
+    0xea, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8,
+    0xf9, 0xfa
+  };
+
+  if (cinfo->is_decompressor) {
+    dc_huff_tbl_ptrs = jcparam_decompress(cinfo)->dc_huff_tbl_ptrs;
+    ac_huff_tbl_ptrs = jcparam_decompress(cinfo)->ac_huff_tbl_ptrs;
+  } else {
+    dc_huff_tbl_ptrs = jcparam_compress(cinfo)->dc_huff_tbl_ptrs;
+    ac_huff_tbl_ptrs = jcparam_compress(cinfo)->ac_huff_tbl_ptrs;
+  }
+
+  add_huff_table(cinfo, &dc_huff_tbl_ptrs[0], bits_dc_luminance,
+                 val_dc_luminance);
+  add_huff_table(cinfo, &ac_huff_tbl_ptrs[0], bits_ac_luminance,
+                 val_ac_luminance);
+  add_huff_table(cinfo, &dc_huff_tbl_ptrs[1], bits_dc_chrominance,
+                 val_dc_chrominance);
+  add_huff_table(cinfo, &ac_huff_tbl_ptrs[1], bits_ac_chrominance,
+                 val_ac_chrominance);
+}
+#endif /* __SAFE_C__ */
 
 
 /*
@@ -37,6 +240,12 @@ jpeg_add_quant_table(j_compress_ptr cinfo, int which_tbl,
  */
 {
   JQUANT_TBL **qtblptr;
+#ifdef __SAFE_C__
+  const unsigned int * __bidi_indexable table;
+#else
+  const unsigned int *table;
+#endif
+  JQUANT_TBL *J_NULLABLE qtbl;
   int i;
   long temp;
 
@@ -47,23 +256,30 @@ jpeg_add_quant_table(j_compress_ptr cinfo, int which_tbl,
   if (which_tbl < 0 || which_tbl >= NUM_QUANT_TBLS)
     ERREXIT1(cinfo, JERR_DQT_INDEX, which_tbl);
 
+  /* basic_table points to DCTSIZE2 entries. */
+  J_UNSAFE_BEGIN
+  table = J_FORGE_BIDI(const unsigned int *, basic_table, DCTSIZE2);
+  J_UNSAFE_END;
   qtblptr = &cinfo->quant_tbl_ptrs[which_tbl];
 
   if (*qtblptr == NULL)
-    *qtblptr = jpeg_alloc_quant_table((j_common_ptr)cinfo);
+    *qtblptr = jpeg_alloc_quant_table(jcparam_common(cinfo));
+  qtbl = *qtblptr;
+  if (qtbl == NULL)
+    J_SAFE_ABORT();
 
   for (i = 0; i < DCTSIZE2; i++) {
-    temp = ((long)basic_table[i] * scale_factor + 50L) / 100L;
+    temp = ((long)table[i] * scale_factor + 50L) / 100L;
     /* limit the values to the valid range */
     if (temp <= 0L) temp = 1L;
     if (temp > 32767L) temp = 32767L; /* max quantizer needed for 12 bits */
     if (force_baseline && temp > 255L)
       temp = 255L;              /* limit to baseline range if requested */
-    (*qtblptr)->quantval[i] = (UINT16)temp;
+    qtbl->quantval[i] = (UINT16)temp;
   }
 
   /* Initialize sent_table FALSE so table will be written to JPEG file. */
-  (*qtblptr)->sent_table = FALSE;
+  qtbl->sent_table = FALSE;
 }
 
 
@@ -188,15 +404,17 @@ jpeg_set_defaults(j_compress_ptr cinfo)
   /* Safety check to ensure start_compress not called yet. */
   if (cinfo->global_state != CSTATE_START)
     ERREXIT1(cinfo, JERR_BAD_STATE, cinfo->global_state);
+  if (cinfo->mem == NULL)
+    J_SAFE_ABORT();
 
   /* Allocate comp_info array large enough for maximum component count.
    * Array is made permanent in case application wants to compress
    * multiple images at same param settings.
-   */
+  */
   if (cinfo->comp_info == NULL)
-    cinfo->comp_info = (jpeg_component_info *)
-      (*cinfo->mem->alloc_small) ((j_common_ptr)cinfo, JPOOL_PERMANENT,
-                                  MAX_COMPONENTS * sizeof(jpeg_component_info));
+    cinfo->comp_info = jcparam_components_from_void
+      ((*cinfo->mem->alloc_small) (jcparam_common(cinfo), JPOOL_PERMANENT,
+                                   MAX_COMPONENTS * sizeof(jpeg_component_info)));
 
   /* Initialize everything not dependent on the color space */
 
@@ -207,7 +425,7 @@ jpeg_set_defaults(j_compress_ptr cinfo)
   /* Set up two quantization tables using default quality of 75 */
   jpeg_set_quality(cinfo, 75, TRUE);
   /* Set up two Huffman tables */
-  std_huff_tables((j_common_ptr)cinfo);
+  std_huff_tables(jcparam_common(cinfo));
 
   /* Initialize default arithmetic coding conditioning */
   for (i = 0; i < NUM_ARITH_TBLS; i++) {
@@ -333,10 +551,15 @@ GLOBAL(void)
 jpeg_set_colorspace(j_compress_ptr cinfo, J_COLOR_SPACE colorspace)
 {
   jpeg_component_info *compptr;
+#ifdef __SAFE_C__
+  jpeg_component_info * __bidi_indexable comps;
+#else
+  jpeg_component_info *comps;
+#endif
   int ci;
 
 #define SET_COMP(index, id, hsamp, vsamp, quant, dctbl, actbl) \
-  (compptr = &cinfo->comp_info[index], \
+  (compptr = &comps[index], \
    compptr->component_id = (id), \
    compptr->h_samp_factor = (hsamp), \
    compptr->v_samp_factor = (vsamp), \
@@ -347,6 +570,13 @@ jpeg_set_colorspace(j_compress_ptr cinfo, J_COLOR_SPACE colorspace)
   /* Safety check to ensure start_compress not called yet. */
   if (cinfo->global_state != CSTATE_START)
     ERREXIT1(cinfo, JERR_BAD_STATE, cinfo->global_state);
+  if (cinfo->comp_info == NULL)
+    J_SAFE_ABORT();
+  /* comp_info was allocated with MAX_COMPONENTS entries. */
+  J_UNSAFE_BEGIN
+  comps = J_FORGE_BIDI(jpeg_component_info *, cinfo->comp_info,
+                       MAX_COMPONENTS);
+  J_UNSAFE_END;
 
   /* For all colorspaces, we use Q and Huff tables 0 for luminance components,
    * tables 1 for chrominance components.
@@ -413,8 +643,8 @@ jpeg_set_colorspace(j_compress_ptr cinfo, J_COLOR_SPACE colorspace)
 
 #ifdef C_PROGRESSIVE_SUPPORTED
 
-LOCAL(jpeg_scan_info *)
-fill_a_scan(jpeg_scan_info *scanptr, int ci, int Ss, int Se, int Ah, int Al)
+LOCAL(J_SCAN_CURSOR)
+fill_a_scan(J_SCAN_CURSOR scanptr, int ci, int Ss, int Se, int Ah, int Al)
 /* Support routine: generate one scan for specified component */
 {
   scanptr->comps_in_scan = 1;
@@ -427,8 +657,8 @@ fill_a_scan(jpeg_scan_info *scanptr, int ci, int Ss, int Se, int Ah, int Al)
   return scanptr;
 }
 
-LOCAL(jpeg_scan_info *)
-fill_scans(jpeg_scan_info *scanptr, int ncomps, int Ss, int Se, int Ah, int Al)
+LOCAL(J_SCAN_CURSOR)
+fill_scans(J_SCAN_CURSOR scanptr, int ncomps, int Ss, int Se, int Ah, int Al)
 /* Support routine: generate one scan for each component */
 {
   int ci;
@@ -445,8 +675,8 @@ fill_scans(jpeg_scan_info *scanptr, int ncomps, int Ss, int Se, int Ah, int Al)
   return scanptr;
 }
 
-LOCAL(jpeg_scan_info *)
-fill_dc_scans(jpeg_scan_info *scanptr, int ncomps, int Ah, int Al)
+LOCAL(J_SCAN_CURSOR)
+fill_dc_scans(J_SCAN_CURSOR scanptr, int ncomps, int Ah, int Al)
 /* Support routine: generate interleaved DC scan if possible, else N scans */
 {
   int ci;
@@ -478,11 +708,13 @@ jpeg_simple_progression(j_compress_ptr cinfo)
 {
   int ncomps = cinfo->num_components;
   int nscans;
-  jpeg_scan_info *scanptr;
+  J_SCAN_CURSOR scanptr;
 
   /* Safety check to ensure start_compress not called yet. */
   if (cinfo->global_state != CSTATE_START)
     ERREXIT1(cinfo, JERR_BAD_STATE, cinfo->global_state);
+  if (cinfo->mem == NULL)
+    J_SAFE_ABORT();
 
 #ifdef C_LOSSLESS_SUPPORTED
   if (cinfo->master->lossless) {
@@ -512,12 +744,18 @@ jpeg_simple_progression(j_compress_ptr cinfo)
    */
   if (cinfo->script_space == NULL || cinfo->script_space_size < nscans) {
     cinfo->script_space_size = MAX(nscans, 10);
-    cinfo->script_space = (jpeg_scan_info *)
-      (*cinfo->mem->alloc_small) ((j_common_ptr)cinfo, JPOOL_PERMANENT,
-                        cinfo->script_space_size * sizeof(jpeg_scan_info));
+    cinfo->script_space = jcparam_scans_from_void
+      ((*cinfo->mem->alloc_small) (jcparam_common(cinfo), JPOOL_PERMANENT,
+                        cinfo->script_space_size * sizeof(jpeg_scan_info)));
   }
-  scanptr = cinfo->script_space;
-  cinfo->scan_info = scanptr;
+  if (cinfo->script_space == NULL)
+    J_SAFE_ABORT();
+  /* script_space has script_space_size entries; cursors retain that view. */
+  J_UNSAFE_BEGIN
+  scanptr = J_FORGE_BIDI(jpeg_scan_info *, cinfo->script_space,
+                         (size_t)cinfo->script_space_size);
+  J_UNSAFE_END;
+  cinfo->scan_info = cinfo->script_space;
   cinfo->num_scans = nscans;
 
   if (ncomps == 3 && cinfo->jpeg_color_space == JCS_YCbCr) {

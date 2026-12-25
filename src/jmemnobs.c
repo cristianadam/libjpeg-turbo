@@ -66,9 +66,14 @@ GLOBAL(size_t)
 jpeg_mem_available(j_common_ptr cinfo, size_t min_bytes_needed,
                    size_t max_bytes_needed, size_t already_allocated)
 {
-  if (cinfo->mem->max_memory_to_use) {
-    if ((size_t)cinfo->mem->max_memory_to_use > already_allocated)
-      return cinfo->mem->max_memory_to_use - already_allocated;
+  struct jpeg_memory_mgr *mem = cinfo->mem;
+
+  /* The memory manager is required once allocation has started. */
+  if (mem == NULL)
+    return 0;
+  if (mem->max_memory_to_use) {
+    if ((size_t)mem->max_memory_to_use > already_allocated)
+      return mem->max_memory_to_use - already_allocated;
     else
       return 0;
   } else {

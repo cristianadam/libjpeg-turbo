@@ -26,6 +26,55 @@
 void jpeg_mem_src_tj(j_decompress_ptr cinfo, const unsigned char *inbuffer,
                      size_t insize);
 
+/* Isolate the common/public structure and allocator cast boundaries. */
+J_UNSAFE static INLINE j_common_ptr
+jdatasrc_tj_common(j_decompress_ptr cinfo)
+{
+  return (j_common_ptr)cinfo;
+}
+
+J_UNSAFE static INLINE struct jpeg_source_mgr *
+jdatasrc_tj_source_pub(void *p)
+{
+  return (struct jpeg_source_mgr *)p;
+}
+
+static INLINE struct jpeg_memory_mgr *
+jdatasrc_tj_mem(j_decompress_ptr cinfo)
+{
+  if (cinfo->mem == NULL)
+    J_SAFE_ABORT();
+  return cinfo->mem;
+}
+
+/* Advance a caller cursor only within its current byte count. */
+J_UNSAFE static INLINE const JOCTET *
+jdatasrc_tj_advance(const JOCTET *p, size_t offset, size_t count)
+{
+#ifdef __SAFE_C__
+  const JOCTET * __bidi_indexable view;
+#else
+  const JOCTET *view;
+#endif
+  view = J_FORGE_BYTES(const JOCTET *, p, count);
+  p = J_FORGE_SINGLE(const JOCTET *, view + offset);
+  return p;
+}
+
+#undef ERREXIT
+#define ERREXIT(cinfo, code) \
+  ((cinfo)->err->msg_code = (code), \
+   (*(cinfo)->err->error_exit) (jdatasrc_tj_common(cinfo)))
+#undef ERREXIT1
+#define ERREXIT1(cinfo, code, p1) \
+  ((cinfo)->err->msg_code = (code), \
+   (cinfo)->err->msg_parm.i[0] = (p1), \
+   (*(cinfo)->err->error_exit) (jdatasrc_tj_common(cinfo)))
+#undef WARNMS
+#define WARNMS(cinfo, code) \
+  ((cinfo)->err->msg_code = (code), \
+   (*(cinfo)->err->emit_message) (jdatasrc_tj_common(cinfo), -1))
+
 
 /*
  * Initialize source --- called by jpeg_read_header
@@ -87,6 +136,8 @@ fill_mem_input_buffer(j_decompress_ptr cinfo)
 
   /* Insert a fake EOI marker */
 
+  if (cinfo->src == NULL)
+    J_SAFE_ABORT();
   cinfo->src->next_input_byte = mybuffer;
   cinfo->src->bytes_in_buffer = 2;
 
@@ -111,6 +162,9 @@ skip_input_data(j_decompress_ptr cinfo, long num_bytes)
 {
   struct jpeg_source_mgr *src = cinfo->src;
 
+  if (src == NULL)
+    J_SAFE_ABORT();
+
   /* Just a dumb implementation for now.  Could use fseek() except
    * it doesn't work on pipes.  Not clear that being smart is worth
    * any trouble anyway --- large skips are infrequent.
@@ -123,7 +177,11 @@ skip_input_data(j_decompress_ptr cinfo, long num_bytes)
        * so suspension need not be handled.
        */
     }
-    src->next_input_byte += (size_t)num_bytes;
+    if (src->next_input_byte == NULL)
+      J_SAFE_ABORT();
+    src->next_input_byte = jdatasrc_tj_advance(src->next_input_byte,
+                                               (size_t)num_bytes,
+                                               src->bytes_in_buffer);
     src->bytes_in_buffer -= (size_t)num_bytes;
   }
 }
@@ -173,9 +231,10 @@ jpeg_mem_src_tj(j_decompress_ptr cinfo, const unsigned char *inbuffer,
    * the first one.
    */
   if (cinfo->src == NULL) {     /* first time for this JPEG object? */
-    cinfo->src = (struct jpeg_source_mgr *)
-      (*cinfo->mem->alloc_small) ((j_common_ptr)cinfo, JPOOL_PERMANENT,
-                                  sizeof(struct jpeg_source_mgr));
+    cinfo->src = jdatasrc_tj_source_pub
+      ((*jdatasrc_tj_mem(cinfo)->alloc_small) (jdatasrc_tj_common(cinfo),
+                                               JPOOL_PERMANENT,
+                                               sizeof(struct jpeg_source_mgr)));
   } else if (cinfo->src->init_source != init_mem_source) {
     /* It is unsafe to reuse the existing source manager unless it was created
      * by this function.
@@ -183,6 +242,8 @@ jpeg_mem_src_tj(j_decompress_ptr cinfo, const unsigned char *inbuffer,
     ERREXIT(cinfo, JERR_BUFFER_SIZE);
   }
 
+  if (cinfo->src == NULL)
+    J_SAFE_ABORT();
   src = cinfo->src;
   src->init_source = init_mem_source;
   src->fill_input_buffer = fill_mem_input_buffer;

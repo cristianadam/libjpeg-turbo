@@ -54,19 +54,106 @@
 #define JPEG_INTERNALS
 #include "jinclude.h"
 #include "jpeglib.h"
-#ifdef WITH_SIMD
+#if J_SIMD_ENABLED
 #include "../simd/jsimd.h"
 #endif
 #include "jsamplecomp.h"
 
+/* The common record is the ABI prefix of jpeg_compress_struct. */
+J_UNSAFE static INLINE j_common_ptr
+jcsample_common(j_compress_ptr cinfo)
+{
+  return (j_common_ptr)cinfo;
+}
+
+#ifdef __SAFE_C__
+typedef _JSAMPROW * __bidi_indexable jcsample_array_view;
+typedef _JSAMPLE * __bidi_indexable jcsample_row_view;
+typedef _JSAMPARRAY * __bidi_indexable jcsample_image_view;
+typedef jpeg_component_info * __bidi_indexable jcsample_component_view;
+#else
+typedef _JSAMPROW *jcsample_array_view;
+typedef _JSAMPLE *jcsample_row_view;
+typedef _JSAMPARRAY *jcsample_image_view;
+typedef jpeg_component_info *jcsample_component_view;
+#endif
+
+/* Forge a caller-provided row array once, at the API trust boundary. */
+J_UNSAFE static INLINE jcsample_array_view
+jcsample_rows(_JSAMPARRAY p, size_t count)
+{
+  return J_FORGE_BIDI(_JSAMPROW *, p, count);
+}
+
+/* The context API guarantees one row above p.  A plain pointer cannot
+ * express that borrow, so launder the cursor before forging the view. */
+J_UNSAFE static INLINE jcsample_array_view
+jcsample_context_rows(_JSAMPARRAY p, size_t count)
+{
+#ifdef __SAFE_C__
+  _JSAMPROW * __unsafe_indexable cursor;
+#else
+  _JSAMPROW *cursor;
+#endif
+  cursor = p;
+  return J_FORGE_BIDI(_JSAMPROW *, cursor - 1, count);
+}
+
+/* Forge one sample row for the number of columns used by the algorithm. */
+J_UNSAFE static INLINE jcsample_row_view
+jcsample_row(_JSAMPROW p, size_t count)
+{
+  return J_FORGE_BIDI(_JSAMPLE *, p, count);
+}
 
 #if BITS_IN_JSAMPLE != 16 || defined(C_LOSSLESS_SUPPORTED)
 
 /* Pointer to routine to downsample a single component */
 typedef void (*downsample1_ptr) (j_compress_ptr cinfo,
                                  jpeg_component_info *compptr,
-                                 _JSAMPARRAY input_data,
-                                 _JSAMPARRAY output_data);
+                                 jcsample_array_view input_data,
+                                 jcsample_array_view output_data);
+
+#if defined(__SAFE_C__) && J_SIMD_ENABLED
+/* Safe C gives the scalar method pointers bounded-view parameters.  These
+ * two adapters keep that private function-pointer type unchanged and confine
+ * the plain SIMD ABI conversion to a documented trust boundary. */
+J_UNSAFE static void
+jcsample_h2v1_downsample_simd(j_compress_ptr cinfo,
+                              jpeg_component_info *compptr,
+                              jcsample_array_view input_data,
+                              jcsample_array_view output_data)
+{
+  jsimd_h2v1_downsample(cinfo, compptr, (JSAMPARRAY)(void *)input_data,
+                        (JSAMPARRAY)(void *)output_data);
+}
+
+J_UNSAFE static void
+jcsample_h2v2_downsample_simd(j_compress_ptr cinfo,
+                              jpeg_component_info *compptr,
+                              jcsample_array_view input_data,
+                              jcsample_array_view output_data)
+{
+  jsimd_h2v2_downsample(cinfo, compptr, (JSAMPARRAY)(void *)input_data,
+                        (JSAMPARRAY)(void *)output_data);
+}
+#define JCSAMPLE_H2V1_SIMD jcsample_h2v1_downsample_simd
+#define JCSAMPLE_H2V2_SIMD jcsample_h2v2_downsample_simd
+#else
+#define JCSAMPLE_H2V1_SIMD jsimd_h2v1_downsample
+#define JCSAMPLE_H2V2_SIMD jsimd_h2v2_downsample
+#endif
+
+#ifdef INPUT_SMOOTHING_SUPPORTED
+METHODDEF(void) h2v2_smooth_downsample(j_compress_ptr cinfo,
+                                       jpeg_component_info *compptr,
+                                       jcsample_array_view input_data,
+                                       jcsample_array_view output_data);
+METHODDEF(void) fullsize_smooth_downsample(j_compress_ptr cinfo,
+                                           jpeg_component_info *compptr,
+                                           jcsample_array_view input_data,
+                                           jcsample_array_view output_data);
+#endif
 
 /* Private subobject */
 
@@ -78,6 +165,34 @@ typedef struct {
 } my_downsampler;
 
 typedef my_downsampler *my_downsample_ptr;
+
+/* Private and public downsamplers share an ABI prefix. */
+J_UNSAFE static INLINE my_downsample_ptr
+jcsample_downsample(struct jpeg_downsampler *p)
+{
+  return (my_downsample_ptr)p;
+}
+
+/* alloc_small returned one private downsampler. */
+J_UNSAFE static INLINE my_downsample_ptr
+jcsample_downsample_from_void(void *p)
+{
+  return (my_downsample_ptr)p;
+}
+
+#undef ERREXIT
+#define ERREXIT(cinfo, code) \
+  ((cinfo)->err->msg_code = (code), \
+   (*(cinfo)->err->error_exit) (jcsample_common(cinfo)))
+#undef ERREXIT1
+#define ERREXIT1(cinfo, code, p1) \
+  ((cinfo)->err->msg_code = (code), \
+   (cinfo)->err->msg_parm.i[0] = (p1), \
+   (*(cinfo)->err->error_exit) (jcsample_common(cinfo)))
+#undef TRACEMS
+#define TRACEMS(cinfo, lvl, code) \
+  ((cinfo)->err->msg_code = (code), \
+   (*(cinfo)->err->emit_message) (jcsample_common(cinfo), (lvl)))
 
 
 /*
@@ -97,10 +212,11 @@ start_pass_downsample(j_compress_ptr cinfo)
  */
 
 LOCAL(void)
-expand_right_edge(_JSAMPARRAY image_data, int num_rows, JDIMENSION input_cols,
+expand_right_edge(jcsample_array_view image_data, int num_rows,
+                  JDIMENSION input_cols,
                   JDIMENSION output_cols)
 {
-  register _JSAMPROW ptr;
+  register jcsample_row_view ptr;
   register _JSAMPLE pixval;
   register int count;
   int row;
@@ -108,7 +224,7 @@ expand_right_edge(_JSAMPARRAY image_data, int num_rows, JDIMENSION input_cols,
 
   if (numcols > 0) {
     for (row = 0; row < num_rows; row++) {
-      ptr = image_data[row] + input_cols;
+      ptr = jcsample_row(image_data[row], (size_t)output_cols) + input_cols;
       pixval = ptr[-1];
       for (count = numcols; count > 0; count--)
         *ptr++ = pixval;
@@ -128,15 +244,45 @@ sep_downsample(j_compress_ptr cinfo, _JSAMPIMAGE input_buf,
                JDIMENSION in_row_index, _JSAMPIMAGE output_buf,
                JDIMENSION out_row_group_index)
 {
-  my_downsample_ptr downsample = (my_downsample_ptr)cinfo->downsample;
+  my_downsample_ptr downsample = jcsample_downsample(cinfo->downsample);
   int ci;
   jpeg_component_info *compptr;
-  _JSAMPARRAY in_ptr, out_ptr;
+  jcsample_image_view input, output;
+  jcsample_component_view components;
+  jcsample_array_view in_rows, out_rows, in_ptr, out_ptr;
+  boolean context;
 
-  for (ci = 0, compptr = cinfo->comp_info; ci < cinfo->num_components;
-       ci++, compptr++) {
-    in_ptr = input_buf[ci] + in_row_index;
-    out_ptr = output_buf[ci] + (out_row_group_index * compptr->v_samp_factor);
+  if (input_buf == NULL || output_buf == NULL || cinfo->comp_info == NULL)
+    J_SAFE_ABORT();
+  J_UNSAFE_BEGIN
+  input = J_FORGE_BIDI(_JSAMPARRAY *, input_buf,
+                       (size_t)cinfo->num_components);
+  output = J_FORGE_BIDI(_JSAMPARRAY *, output_buf,
+                        (size_t)cinfo->num_components);
+  components = J_FORGE_BIDI(jpeg_component_info *, cinfo->comp_info,
+                            (size_t)cinfo->num_components);
+  J_UNSAFE_END;
+
+  for (ci = 0; ci < cinfo->num_components; ci++) {
+    compptr = &components[ci];
+    context = FALSE;
+#ifdef INPUT_SMOOTHING_SUPPORTED
+    context = (downsample->methods[ci] == h2v2_smooth_downsample ||
+               downsample->methods[ci] == fullsize_smooth_downsample);
+#endif
+    if (context) {
+      in_rows = jcsample_context_rows
+        (input[ci], (size_t)(in_row_index + cinfo->max_v_samp_factor + 2));
+      in_ptr = in_rows + in_row_index + 1;
+    } else {
+      in_rows = jcsample_rows
+        (input[ci], (size_t)(in_row_index + cinfo->max_v_samp_factor));
+      in_ptr = in_rows + in_row_index;
+    }
+    out_rows = jcsample_rows
+      (output[ci], (size_t)((out_row_group_index + 1) *
+                            compptr->v_samp_factor));
+    out_ptr = out_rows + out_row_group_index * compptr->v_samp_factor;
     (*downsample->methods[ci]) (cinfo, compptr, in_ptr, out_ptr);
   }
 }
@@ -151,13 +297,13 @@ sep_downsample(j_compress_ptr cinfo, _JSAMPIMAGE input_buf,
 
 METHODDEF(void)
 int_downsample(j_compress_ptr cinfo, jpeg_component_info *compptr,
-               _JSAMPARRAY input_data, _JSAMPARRAY output_data)
+               jcsample_array_view input_data, jcsample_array_view output_data)
 {
   int inrow, outrow, h_expand, v_expand, numpix, numpix2, h, v;
   JDIMENSION outcol, outcol_h;  /* outcol_h == outcol*h_expand */
   int data_unit = cinfo->master->lossless ? 1 : DCTSIZE;
   JDIMENSION output_cols = compptr->width_in_blocks * data_unit;
-  _JSAMPROW inptr, outptr;
+  jcsample_row_view inptr, outptr;
   JLONG outvalue;
 
   h_expand = cinfo->max_h_samp_factor / compptr->h_samp_factor;
@@ -174,12 +320,13 @@ int_downsample(j_compress_ptr cinfo, jpeg_component_info *compptr,
 
   inrow = 0;
   for (outrow = 0; outrow < compptr->v_samp_factor; outrow++) {
-    outptr = output_data[outrow];
+    outptr = jcsample_row(output_data[outrow], (size_t)output_cols);
     for (outcol = 0, outcol_h = 0; outcol < output_cols;
          outcol++, outcol_h += h_expand) {
       outvalue = 0;
       for (v = 0; v < v_expand; v++) {
-        inptr = input_data[inrow + v] + outcol_h;
+        inptr = jcsample_row(input_data[inrow + v],
+                             (size_t)(outcol_h + h_expand)) + outcol_h;
         for (h = 0; h < h_expand; h++) {
           outvalue += (JLONG)(*inptr++);
         }
@@ -199,7 +346,7 @@ int_downsample(j_compress_ptr cinfo, jpeg_component_info *compptr,
 
 METHODDEF(void)
 fullsize_downsample(j_compress_ptr cinfo, jpeg_component_info *compptr,
-                    _JSAMPARRAY input_data, _JSAMPARRAY output_data)
+                    jcsample_array_view input_data, jcsample_array_view output_data)
 {
   int data_unit = cinfo->master->lossless ? 1 : DCTSIZE;
 
@@ -226,13 +373,13 @@ fullsize_downsample(j_compress_ptr cinfo, jpeg_component_info *compptr,
 
 METHODDEF(void)
 h2v1_downsample(j_compress_ptr cinfo, jpeg_component_info *compptr,
-                _JSAMPARRAY input_data, _JSAMPARRAY output_data)
+                jcsample_array_view input_data, jcsample_array_view output_data)
 {
   int outrow;
   JDIMENSION outcol;
   int data_unit = cinfo->master->lossless ? 1 : DCTSIZE;
   JDIMENSION output_cols = compptr->width_in_blocks * data_unit;
-  register _JSAMPROW inptr, outptr;
+  register jcsample_row_view inptr, outptr;
   register int bias;
 
   /* Expand input data enough to let all the output samples be generated
@@ -243,8 +390,8 @@ h2v1_downsample(j_compress_ptr cinfo, jpeg_component_info *compptr,
                     output_cols * 2);
 
   for (outrow = 0; outrow < compptr->v_samp_factor; outrow++) {
-    outptr = output_data[outrow];
-    inptr = input_data[outrow];
+    outptr = jcsample_row(output_data[outrow], (size_t)output_cols);
+    inptr = jcsample_row(input_data[outrow], (size_t)(2 * output_cols));
     bias = 0;                   /* bias = 0,1,0,1,... for successive samples */
     for (outcol = 0; outcol < output_cols; outcol++) {
       *outptr++ = (_JSAMPLE)((inptr[0] + inptr[1] + bias) >> 1);
@@ -263,13 +410,13 @@ h2v1_downsample(j_compress_ptr cinfo, jpeg_component_info *compptr,
 
 METHODDEF(void)
 h2v2_downsample(j_compress_ptr cinfo, jpeg_component_info *compptr,
-                _JSAMPARRAY input_data, _JSAMPARRAY output_data)
+                jcsample_array_view input_data, jcsample_array_view output_data)
 {
   int inrow, outrow;
   JDIMENSION outcol;
   int data_unit = cinfo->master->lossless ? 1 : DCTSIZE;
   JDIMENSION output_cols = compptr->width_in_blocks * data_unit;
-  register _JSAMPROW inptr0, inptr1, outptr;
+  register jcsample_row_view inptr0, inptr1, outptr;
   register int bias;
 
   /* Expand input data enough to let all the output samples be generated
@@ -281,9 +428,9 @@ h2v2_downsample(j_compress_ptr cinfo, jpeg_component_info *compptr,
 
   inrow = 0;
   for (outrow = 0; outrow < compptr->v_samp_factor; outrow++) {
-    outptr = output_data[outrow];
-    inptr0 = input_data[inrow];
-    inptr1 = input_data[inrow + 1];
+    outptr = jcsample_row(output_data[outrow], (size_t)output_cols);
+    inptr0 = jcsample_row(input_data[inrow], (size_t)(2 * output_cols));
+    inptr1 = jcsample_row(input_data[inrow + 1], (size_t)(2 * output_cols));
     bias = 1;                   /* bias = 1,2,1,2,... for successive samples */
     for (outcol = 0; outcol < output_cols; outcol++) {
       *outptr++ = (_JSAMPLE)
@@ -306,13 +453,13 @@ h2v2_downsample(j_compress_ptr cinfo, jpeg_component_info *compptr,
 
 METHODDEF(void)
 h2v2_smooth_downsample(j_compress_ptr cinfo, jpeg_component_info *compptr,
-                       _JSAMPARRAY input_data, _JSAMPARRAY output_data)
+                       jcsample_array_view input_data, jcsample_array_view output_data)
 {
   int inrow, outrow;
   JDIMENSION colctr;
   int data_unit = cinfo->master->lossless ? 1 : DCTSIZE;
   JDIMENSION output_cols = compptr->width_in_blocks * data_unit;
-  register _JSAMPROW inptr0, inptr1, above_ptr, below_ptr, outptr;
+  register jcsample_row_view inptr0, inptr1, above_ptr, below_ptr, outptr;
   JLONG membersum, neighsum, memberscale, neighscale;
 
   /* Expand input data enough to let all the output samples be generated
@@ -340,11 +487,11 @@ h2v2_smooth_downsample(j_compress_ptr cinfo, jpeg_component_info *compptr,
 
   inrow = 0;
   for (outrow = 0; outrow < compptr->v_samp_factor; outrow++) {
-    outptr = output_data[outrow];
-    inptr0 = input_data[inrow];
-    inptr1 = input_data[inrow + 1];
-    above_ptr = input_data[inrow - 1];
-    below_ptr = input_data[inrow + 2];
+    outptr = jcsample_row(output_data[outrow], (size_t)output_cols);
+    inptr0 = jcsample_row(input_data[inrow], (size_t)(2 * output_cols));
+    inptr1 = jcsample_row(input_data[inrow + 1], (size_t)(2 * output_cols));
+    above_ptr = jcsample_row(input_data[inrow - 1], (size_t)(2 * output_cols));
+    below_ptr = jcsample_row(input_data[inrow + 2], (size_t)(2 * output_cols));
 
     /* Special case for first column: pretend column -1 is same as column 0 */
     membersum = inptr0[0] + inptr0[1] + inptr1[0] + inptr1[1];
@@ -395,13 +542,13 @@ h2v2_smooth_downsample(j_compress_ptr cinfo, jpeg_component_info *compptr,
 
 METHODDEF(void)
 fullsize_smooth_downsample(j_compress_ptr cinfo, jpeg_component_info *compptr,
-                           _JSAMPARRAY input_data, _JSAMPARRAY output_data)
+                           jcsample_array_view input_data, jcsample_array_view output_data)
 {
   int outrow;
   JDIMENSION colctr;
   int data_unit = cinfo->master->lossless ? 1 : DCTSIZE;
   JDIMENSION output_cols = compptr->width_in_blocks * data_unit;
-  register _JSAMPROW inptr, above_ptr, below_ptr, outptr;
+  register jcsample_row_view inptr, above_ptr, below_ptr, outptr;
   JLONG membersum, neighsum, memberscale, neighscale;
   int colsum, lastcolsum, nextcolsum;
 
@@ -422,10 +569,10 @@ fullsize_smooth_downsample(j_compress_ptr cinfo, jpeg_component_info *compptr,
   neighscale = cinfo->smoothing_factor * 64; /* scaled SF */
 
   for (outrow = 0; outrow < compptr->v_samp_factor; outrow++) {
-    outptr = output_data[outrow];
-    inptr = input_data[outrow];
-    above_ptr = input_data[outrow - 1];
-    below_ptr = input_data[outrow + 1];
+    outptr = jcsample_row(output_data[outrow], (size_t)output_cols);
+    inptr = jcsample_row(input_data[outrow], (size_t)output_cols);
+    above_ptr = jcsample_row(input_data[outrow - 1], (size_t)output_cols);
+    below_ptr = jcsample_row(input_data[outrow + 1], (size_t)output_cols);
 
     /* Special case for first column */
     colsum = (*above_ptr++) + (*below_ptr++) + inptr[0];
@@ -469,6 +616,7 @@ _jinit_downsampler(j_compress_ptr cinfo)
   my_downsample_ptr downsample;
   int ci;
   jpeg_component_info *compptr;
+  jcsample_component_view components;
 #ifdef INPUT_SMOOTHING_SUPPORTED
   boolean smoothok = TRUE;
 #endif
@@ -489,10 +637,12 @@ _jinit_downsampler(j_compress_ptr cinfo)
       ERREXIT1(cinfo, JERR_BAD_PRECISION, cinfo->data_precision);
   }
 
-  downsample = (my_downsample_ptr)
-    (*cinfo->mem->alloc_small) ((j_common_ptr)cinfo, JPOOL_IMAGE,
-                                sizeof(my_downsampler));
-  cinfo->downsample = (struct jpeg_downsampler *)downsample;
+  if (cinfo->mem == NULL)
+    J_SAFE_ABORT();
+  downsample = jcsample_downsample_from_void
+    ((*cinfo->mem->alloc_small) (jcsample_common(cinfo), JPOOL_IMAGE,
+                                 sizeof(my_downsampler)));
+  cinfo->downsample = &downsample->pub;
   downsample->pub.start_pass = start_pass_downsample;
   downsample->pub._downsample = sep_downsample;
   downsample->pub.need_context_rows = FALSE;
@@ -501,8 +651,14 @@ _jinit_downsampler(j_compress_ptr cinfo)
     ERREXIT(cinfo, JERR_CCIR601_NOTIMPL);
 
   /* Verify we can handle the sampling factors, and set up method pointers */
-  for (ci = 0, compptr = cinfo->comp_info; ci < cinfo->num_components;
-       ci++, compptr++) {
+  if (cinfo->comp_info == NULL)
+    J_SAFE_ABORT();
+  J_UNSAFE_BEGIN
+  components = J_FORGE_BIDI(jpeg_component_info *, cinfo->comp_info,
+                            (size_t)cinfo->num_components);
+  J_UNSAFE_END;
+  for (ci = 0; ci < cinfo->num_components; ci++) {
+    compptr = &components[ci];
     if (compptr->h_samp_factor == cinfo->max_h_samp_factor &&
         compptr->v_samp_factor == cinfo->max_v_samp_factor) {
 #ifdef INPUT_SMOOTHING_SUPPORTED
@@ -517,9 +673,9 @@ _jinit_downsampler(j_compress_ptr cinfo)
 #ifdef INPUT_SMOOTHING_SUPPORTED
       smoothok = FALSE;
 #endif
-#ifdef WITH_SIMD
+#if J_SIMD_ENABLED
       if (jsimd_set_h2v1_downsample(cinfo))
-        downsample->methods[ci] = jsimd_h2v1_downsample;
+        downsample->methods[ci] = JCSAMPLE_H2V1_SIMD;
       else
 #endif
         downsample->methods[ci] = h2v1_downsample;
@@ -532,9 +688,9 @@ _jinit_downsampler(j_compress_ptr cinfo)
       } else
 #endif
       {
-#ifdef WITH_SIMD
+#if J_SIMD_ENABLED
         if (jsimd_set_h2v2_downsample(cinfo))
-          downsample->methods[ci] = jsimd_h2v2_downsample;
+          downsample->methods[ci] = JCSAMPLE_H2V2_SIMD;
         else
 #endif
           downsample->methods[ci] = h2v2_downsample;

@@ -17,6 +17,7 @@
  * optimizations.  Most users will not need to touch this file.
  */
 
+#include "jsafe-c.h"
 
 /*
  * Maximum number of components (color channels) allowed in JPEG image.

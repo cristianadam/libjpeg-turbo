@@ -18,6 +18,7 @@
  */
 
 #include "jconfigint.h"
+#include "jsafe-c.h"
 
 
 /* Derived data constructed for each Huffman table */
@@ -52,7 +53,7 @@ typedef struct {
 
 /* Expand a Huffman table definition into the derived format */
 EXTERN(void) jpeg_make_d_derived_tbl(j_decompress_ptr cinfo, boolean isDC,
-                                     int tblno, d_derived_tbl **pdtbl);
+                                     int tblno, d_derived_tbl *J_NULLABLE *pdtbl);
 
 
 /*

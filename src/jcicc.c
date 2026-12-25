@@ -19,6 +19,23 @@
 #include "jerror.h"
 
 
+/* The common record is the ABI prefix of jpeg_compress_struct. */
+J_UNSAFE static INLINE j_common_ptr
+jccicc_common(j_compress_ptr cinfo)
+{
+  return (j_common_ptr)cinfo;
+}
+
+#undef ERREXIT
+#define ERREXIT(cinfo, code) \
+  ((cinfo)->err->msg_code = (code), \
+   (*(cinfo)->err->error_exit) (jccicc_common(cinfo)))
+#undef ERREXIT1
+#define ERREXIT1(cinfo, code, p1) \
+  ((cinfo)->err->msg_code = (code), \
+   (cinfo)->err->msg_parm.i[0] = (p1), \
+   (*(cinfo)->err->error_exit) (jccicc_common(cinfo)))
+
 /*
  * Since an ICC profile can be larger than the maximum size of a JPEG marker
  * (64K), we need provisions to split it into multiple markers.  The format
@@ -54,11 +71,27 @@ jpeg_write_icc_profile(j_compress_ptr cinfo, const JOCTET *icc_data_ptr,
   unsigned int num_markers;     /* total number of markers we'll write */
   int cur_marker = 1;           /* per spec, counting starts at 1 */
   unsigned int length;          /* number of bytes to write in this marker */
+#ifdef __SAFE_C__
+  const JOCTET * __bidi_indexable icc_data_view;
+#else
+  const JOCTET *icc_data_view;
+#endif
 
-  if (icc_data_ptr == NULL || icc_data_len == 0)
+  if (icc_data_ptr == NULL || icc_data_len == 0) {
     ERREXIT(cinfo, JERR_BUFFER_SIZE);
-  if (cinfo->global_state < CSTATE_SCANNING)
+    J_SAFE_ABORT();
+  }
+  if (cinfo->global_state < CSTATE_SCANNING) {
     ERREXIT1(cinfo, JERR_BAD_STATE, cinfo->global_state);
+    J_SAFE_ABORT();
+  }
+
+  /* The API supplies icc_data_len bytes from icc_data_ptr.  Follow only this
+   * bounded view while the public length is consumed by the chunking loop.
+   */
+  J_UNSAFE_BEGIN
+  icc_data_view = J_FORGE_BYTES(const JOCTET *, icc_data_ptr, icc_data_len);
+  J_UNSAFE_END;
 
   /* Calculate the number of markers we'll need, rounding up of course */
   num_markers = icc_data_len / MAX_DATA_BYTES_IN_MARKER;
@@ -107,8 +140,8 @@ jpeg_write_icc_profile(j_compress_ptr cinfo, const JOCTET *icc_data_ptr,
 
     /* Add the profile data */
     while (length--) {
-      jpeg_write_m_byte(cinfo, *icc_data_ptr);
-      icc_data_ptr++;
+      jpeg_write_m_byte(cinfo, *icc_data_view);
+      icc_data_view++;
     }
     cur_marker++;
   }

@@ -34,6 +34,34 @@
 #include "jsimd.h"
 #include "jsimdint.h"
 
+/* The compressor and decompressor objects share jpeg_common_fields at the
+ * start of their public structures.  These small helpers are the only
+ * trusted type punning in the dispatcher; all field accesses remain checked
+ * against the appropriate public object type. */
+J_UNSAFE static INLINE j_decompress_ptr
+jsimd_as_decompress(j_common_ptr cinfo)
+{
+  return (j_decompress_ptr)cinfo;
+}
+
+J_UNSAFE static INLINE j_compress_ptr
+jsimd_as_compress(j_common_ptr cinfo)
+{
+  return (j_compress_ptr)cinfo;
+}
+
+J_UNSAFE static INLINE j_common_ptr
+jsimd_common_compress(j_compress_ptr cinfo)
+{
+  return (j_common_ptr)cinfo;
+}
+
+J_UNSAFE static INLINE j_common_ptr
+jsimd_common_decompress(j_decompress_ptr cinfo)
+{
+  return (j_common_ptr)cinfo;
+}
+
 #if SIMD_ARCHITECTURE == X86_64 || SIMD_ARCHITECTURE == I386
 
 /*
@@ -58,11 +86,11 @@ init_simd(j_common_ptr cinfo)
   char env[2] = { 0 };
 #endif
   unsigned int simd_support = cinfo->is_decompressor ?
-                              ((j_decompress_ptr)cinfo)->master->simd_support :
-                              ((j_compress_ptr)cinfo)->master->simd_support;
+                              (jsimd_as_decompress(cinfo))->master->simd_support :
+                              (jsimd_as_compress(cinfo))->master->simd_support;
   unsigned int simd_huffman = cinfo->is_decompressor ?
-                              ((j_decompress_ptr)cinfo)->master->simd_huffman :
-                              ((j_compress_ptr)cinfo)->master->simd_huffman;
+                              (jsimd_as_decompress(cinfo))->master->simd_huffman :
+                              (jsimd_as_compress(cinfo))->master->simd_huffman;
 
   if (simd_support != JSIMD_UNDEFINED)
     return;
@@ -104,11 +132,11 @@ init_simd(j_common_ptr cinfo)
 #endif
 
   if (cinfo->is_decompressor) {
-    ((j_decompress_ptr)cinfo)->master->simd_support = simd_support;
-    ((j_decompress_ptr)cinfo)->master->simd_huffman = simd_huffman;
+    (jsimd_as_decompress(cinfo))->master->simd_support = simd_support;
+    (jsimd_as_decompress(cinfo))->master->simd_huffman = simd_huffman;
   } else {
-    ((j_compress_ptr)cinfo)->master->simd_support = simd_support;
-    ((j_compress_ptr)cinfo)->master->simd_huffman = simd_huffman;
+    (jsimd_as_compress(cinfo))->master->simd_support = simd_support;
+    (jsimd_as_compress(cinfo))->master->simd_huffman = simd_huffman;
   }
 }
 
@@ -116,7 +144,7 @@ init_simd(j_common_ptr cinfo)
 HIDDEN unsigned int
 jsimd_set_rgb_ycc(j_compress_ptr cinfo)
 {
-  init_simd((j_common_ptr)cinfo);
+  init_simd(jsimd_common_compress(cinfo));
 
   if (BITS_IN_JSAMPLE != 8)
     return JSIMD_NONE;
@@ -173,7 +201,7 @@ jsimd_set_rgb_ycc(j_compress_ptr cinfo)
 HIDDEN unsigned int
 jsimd_set_rgb_gray(j_compress_ptr cinfo)
 {
-  init_simd((j_common_ptr)cinfo);
+  init_simd(jsimd_common_compress(cinfo));
 
   if (BITS_IN_JSAMPLE != 8)
     return JSIMD_NONE;
@@ -231,6 +259,8 @@ HIDDEN void
 jsimd_color_convert(j_compress_ptr cinfo, JSAMPARRAY input_buf,
                     JSAMPIMAGE output_buf, JDIMENSION output_row, int num_rows)
 {
+  if (!cinfo->cconvert || !cinfo->cconvert->color_convert_simd)
+    J_SAFE_ABORT();
   cinfo->cconvert->color_convert_simd(cinfo->image_width, input_buf,
                                       output_buf, output_row, num_rows);
 }
@@ -239,7 +269,7 @@ jsimd_color_convert(j_compress_ptr cinfo, JSAMPARRAY input_buf,
 HIDDEN unsigned int
 jsimd_set_ycc_rgb(j_decompress_ptr cinfo)
 {
-  init_simd((j_common_ptr)cinfo);
+  init_simd(jsimd_common_decompress(cinfo));
 
   if (BITS_IN_JSAMPLE != 8)
     return JSIMD_NONE;
@@ -297,7 +327,7 @@ HIDDEN unsigned int
 jsimd_set_ycc_rgb565(j_decompress_ptr cinfo)
 {
 #if SIMD_ARCHITECTURE == ARM64 || SIMD_ARCHITECTURE == ARM
-  init_simd((j_common_ptr)cinfo);
+  init_simd(jsimd_common_decompress(cinfo));
 
   if (BITS_IN_JSAMPLE != 8)
     return JSIMD_NONE;
@@ -321,6 +351,8 @@ jsimd_color_deconvert(j_decompress_ptr cinfo, JSAMPIMAGE input_buf,
                       JDIMENSION input_row, JSAMPARRAY output_buf,
                       int num_rows)
 {
+  if (!cinfo->cconvert || !cinfo->cconvert->color_convert_simd)
+    J_SAFE_ABORT();
   cinfo->cconvert->color_convert_simd(cinfo->output_width, input_buf,
                                       input_row, output_buf, num_rows);
 }
@@ -329,7 +361,7 @@ jsimd_color_deconvert(j_decompress_ptr cinfo, JSAMPIMAGE input_buf,
 HIDDEN unsigned int
 jsimd_set_h2v1_downsample(j_compress_ptr cinfo)
 {
-  init_simd((j_common_ptr)cinfo);
+  init_simd(jsimd_common_compress(cinfo));
 
   if (BITS_IN_JSAMPLE != 8)
     return JSIMD_NONE;
@@ -389,7 +421,7 @@ jsimd_h2v1_downsample(j_compress_ptr cinfo, jpeg_component_info *compptr,
 HIDDEN unsigned int
 jsimd_set_h2v2_downsample(j_compress_ptr cinfo)
 {
-  init_simd((j_common_ptr)cinfo);
+  init_simd(jsimd_common_compress(cinfo));
 
   if (BITS_IN_JSAMPLE != 8)
     return JSIMD_NONE;
@@ -454,7 +486,7 @@ jsimd_h2v2_downsample(j_compress_ptr cinfo, jpeg_component_info *compptr,
 HIDDEN unsigned int
 jsimd_set_h2v1_upsample(j_decompress_ptr cinfo)
 {
-  init_simd((j_common_ptr)cinfo);
+  init_simd(jsimd_common_decompress(cinfo));
 
   if (BITS_IN_JSAMPLE != 8)
     return JSIMD_NONE;
@@ -512,7 +544,7 @@ jsimd_h2v1_upsample(j_decompress_ptr cinfo, jpeg_component_info *compptr,
 HIDDEN unsigned int
 jsimd_set_h2v2_upsample(j_decompress_ptr cinfo)
 {
-  init_simd((j_common_ptr)cinfo);
+  init_simd(jsimd_common_decompress(cinfo));
 
   if (BITS_IN_JSAMPLE != 8)
     return JSIMD_NONE;
@@ -570,7 +602,7 @@ jsimd_h2v2_upsample(j_decompress_ptr cinfo, jpeg_component_info *compptr,
 HIDDEN unsigned int
 jsimd_set_h2v1_fancy_upsample(j_decompress_ptr cinfo)
 {
-  init_simd((j_common_ptr)cinfo);
+  init_simd(jsimd_common_decompress(cinfo));
 
   if (BITS_IN_JSAMPLE != 8)
     return JSIMD_NONE;
@@ -635,7 +667,7 @@ jsimd_h2v1_fancy_upsample(j_decompress_ptr cinfo, jpeg_component_info *compptr,
 HIDDEN unsigned int
 jsimd_set_h2v2_fancy_upsample(j_decompress_ptr cinfo)
 {
-  init_simd((j_common_ptr)cinfo);
+  init_simd(jsimd_common_decompress(cinfo));
 
   if (BITS_IN_JSAMPLE != 8)
     return JSIMD_NONE;
@@ -702,7 +734,7 @@ jsimd_h2v2_fancy_upsample(j_decompress_ptr cinfo, jpeg_component_info *compptr,
 HIDDEN unsigned int
 jsimd_set_h1v2_fancy_upsample(j_decompress_ptr cinfo)
 {
-  init_simd((j_common_ptr)cinfo);
+  init_simd(jsimd_common_decompress(cinfo));
 
   if (BITS_IN_JSAMPLE != 8)
     return JSIMD_NONE;
@@ -735,7 +767,7 @@ jsimd_h1v2_fancy_upsample(j_decompress_ptr cinfo, jpeg_component_info *compptr,
 HIDDEN unsigned int
 jsimd_set_h2v1_merged_upsample(j_decompress_ptr cinfo)
 {
-  init_simd((j_common_ptr)cinfo);
+  init_simd(jsimd_common_decompress(cinfo));
 
   if (BITS_IN_JSAMPLE != 8)
     return JSIMD_NONE;
@@ -799,7 +831,7 @@ jsimd_h2v1_merged_upsample(j_decompress_ptr cinfo, JSAMPIMAGE input_buf,
 HIDDEN unsigned int
 jsimd_set_h2v2_merged_upsample(j_decompress_ptr cinfo)
 {
-  init_simd((j_common_ptr)cinfo);
+  init_simd(jsimd_common_decompress(cinfo));
 
   if (BITS_IN_JSAMPLE != 8)
     return JSIMD_NONE;
@@ -863,7 +895,7 @@ jsimd_h2v2_merged_upsample(j_decompress_ptr cinfo, JSAMPIMAGE input_buf,
 HIDDEN unsigned int
 jsimd_set_convsamp(j_compress_ptr cinfo, convsamp_method_ptr *method)
 {
-  init_simd((j_common_ptr)cinfo);
+  init_simd(jsimd_common_compress(cinfo));
 
   if (BITS_IN_JSAMPLE != 8)
     return JSIMD_NONE;
@@ -912,7 +944,7 @@ HIDDEN unsigned int
 jsimd_set_convsamp_float(j_compress_ptr cinfo,
                          float_convsamp_method_ptr *method)
 {
-  init_simd((j_common_ptr)cinfo);
+  init_simd(jsimd_common_compress(cinfo));
 
   if (BITS_IN_JSAMPLE != 8)
     return JSIMD_NONE;
@@ -945,7 +977,7 @@ jsimd_set_convsamp_float(j_compress_ptr cinfo,
 HIDDEN unsigned int
 jsimd_set_fdct_islow(j_compress_ptr cinfo, forward_DCT_method_ptr *method)
 {
-  init_simd((j_common_ptr)cinfo);
+  init_simd(jsimd_common_compress(cinfo));
 
   if (sizeof(DCTELEM) != 2)
     return JSIMD_NONE;
@@ -996,7 +1028,7 @@ jsimd_set_fdct_islow(j_compress_ptr cinfo, forward_DCT_method_ptr *method)
 HIDDEN unsigned int
 jsimd_set_fdct_ifast(j_compress_ptr cinfo, forward_DCT_method_ptr *method)
 {
-  init_simd((j_common_ptr)cinfo);
+  init_simd(jsimd_common_compress(cinfo));
 
   if (sizeof(DCTELEM) != 2)
     return JSIMD_NONE;
@@ -1043,7 +1075,7 @@ HIDDEN unsigned int
 jsimd_set_fdct_float(j_compress_ptr cinfo, float_DCT_method_ptr *method)
 {
 #if SIMD_ARCHITECTURE == X86_64 || SIMD_ARCHITECTURE == I386
-  init_simd((j_common_ptr)cinfo);
+  init_simd(jsimd_common_compress(cinfo));
 
   if (sizeof(FAST_FLOAT) != 4)
     return JSIMD_NONE;
@@ -1068,7 +1100,7 @@ jsimd_set_fdct_float(j_compress_ptr cinfo, float_DCT_method_ptr *method)
 HIDDEN unsigned int
 jsimd_set_quantize(j_compress_ptr cinfo, quantize_method_ptr *method)
 {
-  init_simd((j_common_ptr)cinfo);
+  init_simd(jsimd_common_compress(cinfo));
 
   if (sizeof(JCOEF) != 2)
     return JSIMD_NONE;
@@ -1120,7 +1152,7 @@ HIDDEN unsigned int
 jsimd_set_quantize_float(j_compress_ptr cinfo,
                          float_quantize_method_ptr *method)
 {
-  init_simd((j_common_ptr)cinfo);
+  init_simd(jsimd_common_compress(cinfo));
 
   if (sizeof(JCOEF) != 2)
     return JSIMD_NONE;
@@ -1151,7 +1183,7 @@ jsimd_set_quantize_float(j_compress_ptr cinfo,
 HIDDEN unsigned int
 jsimd_set_idct_islow(j_decompress_ptr cinfo)
 {
-  init_simd((j_common_ptr)cinfo);
+  init_simd(jsimd_common_decompress(cinfo));
 
   if (sizeof(JCOEF) != 2)
     return JSIMD_NONE;
@@ -1220,7 +1252,7 @@ jsimd_idct_islow(j_decompress_ptr cinfo, jpeg_component_info *compptr,
 HIDDEN unsigned int
 jsimd_set_idct_ifast(j_decompress_ptr cinfo)
 {
-  init_simd((j_common_ptr)cinfo);
+  init_simd(jsimd_common_decompress(cinfo));
 
   if (sizeof(JCOEF) != 2)
     return JSIMD_NONE;
@@ -1287,7 +1319,7 @@ HIDDEN unsigned int
 jsimd_set_idct_float(j_decompress_ptr cinfo)
 {
 #if SIMD_ARCHITECTURE == X86_64 || SIMD_ARCHITECTURE == I386
-  init_simd((j_common_ptr)cinfo);
+  init_simd(jsimd_common_decompress(cinfo));
 
   if (sizeof(JCOEF) != 2)
     return JSIMD_NONE;
@@ -1337,7 +1369,7 @@ jsimd_idct_float(j_decompress_ptr cinfo, jpeg_component_info *compptr,
 HIDDEN unsigned int
 jsimd_set_idct_2x2(j_decompress_ptr cinfo)
 {
-  init_simd((j_common_ptr)cinfo);
+  init_simd(jsimd_common_decompress(cinfo));
 
   if (sizeof(JCOEF) != 2)
     return JSIMD_NONE;
@@ -1386,7 +1418,7 @@ jsimd_idct_2x2(j_decompress_ptr cinfo, jpeg_component_info *compptr,
 HIDDEN unsigned int
 jsimd_set_idct_4x4(j_decompress_ptr cinfo)
 {
-  init_simd((j_common_ptr)cinfo);
+  init_simd(jsimd_common_decompress(cinfo));
 
   if (sizeof(JCOEF) != 2)
     return JSIMD_NONE;
@@ -1435,7 +1467,7 @@ jsimd_idct_4x4(j_decompress_ptr cinfo, jpeg_component_info *compptr,
 HIDDEN unsigned int
 jsimd_set_huff_encode_one_block(j_compress_ptr cinfo)
 {
-  init_simd((j_common_ptr)cinfo);
+  init_simd(jsimd_common_compress(cinfo));
 
   if (sizeof(JCOEF) != 2)
     return JSIMD_NONE;
@@ -1467,7 +1499,7 @@ HIDDEN unsigned int
 jsimd_set_encode_mcu_AC_first_prepare(j_compress_ptr cinfo,
   void (**method) (const JCOEF *, const int *, int, int, UJCOEF *, size_t *))
 {
-  init_simd((j_common_ptr)cinfo);
+  init_simd(jsimd_common_compress(cinfo));
 
   if (sizeof(JCOEF) != 2)
     return JSIMD_NONE;
@@ -1494,7 +1526,7 @@ HIDDEN unsigned int
 jsimd_set_encode_mcu_AC_refine_prepare(j_compress_ptr cinfo,
   int (**method) (const JCOEF *, const int *, int, int, UJCOEF *, size_t *))
 {
-  init_simd((j_common_ptr)cinfo);
+  init_simd(jsimd_common_compress(cinfo));
 
   if (sizeof(JCOEF) != 2)
     return JSIMD_NONE;

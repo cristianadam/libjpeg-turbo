@@ -99,6 +99,109 @@ typedef struct {
 typedef my_marker_writer *my_marker_ptr;
 
 
+#ifdef __SAFE_C__
+#define JCM_OUTPUT_VIEW JOCTET * __bidi_indexable
+#define JCM_COMPONENT_VIEW jpeg_component_info * __bidi_indexable
+#else
+#define JCM_OUTPUT_VIEW JOCTET *
+#define JCM_COMPONENT_VIEW jpeg_component_info *
+#endif
+
+/* The common record is the ABI prefix of jpeg_compress_struct. */
+J_UNSAFE static INLINE j_common_ptr
+jcmarker_common(j_compress_ptr cinfo)
+{
+  return (j_common_ptr)cinfo;
+}
+
+J_UNSAFE static INLINE my_marker_ptr
+jcmarker_private_from_pub(struct jpeg_marker_writer *p)
+{
+  /* marker points to the public prefix of my_marker_writer. */
+  return (my_marker_ptr)p;
+}
+
+J_UNSAFE static INLINE struct jpeg_marker_writer *
+jcmarker_pub_from_private(my_marker_ptr p)
+{
+  /* Convert the public prefix back to the private allocation type. */
+  return (struct jpeg_marker_writer *)p;
+}
+
+J_UNSAFE static INLINE my_marker_ptr
+jcmarker_private_from_void(void *p)
+{
+  /* alloc_small returned one my_marker_writer object. */
+  return (my_marker_ptr)p;
+}
+
+static INLINE struct jpeg_destination_mgr *
+jcmarker_destination(j_compress_ptr cinfo)
+{
+  struct jpeg_destination_mgr *dest = cinfo->dest;
+  if (dest == NULL)
+    J_SAFE_ABORT();
+  return dest;
+}
+
+static INLINE struct jpeg_memory_mgr *
+jcmarker_mem(j_compress_ptr cinfo)
+{
+  struct jpeg_memory_mgr *mem = cinfo->mem;
+  if (mem == NULL)
+    J_SAFE_ABORT();
+  return mem;
+}
+
+/* Forge the destination pointer/count pair for one output byte.  The public
+ * cursor remains plain; the view is converted back only after the write.
+ */
+J_UNSAFE static INLINE JCM_OUTPUT_VIEW
+jcmarker_output_view(JOCTET *p, size_t count)
+{
+  if (p == NULL || count == 0)
+    J_SAFE_ABORT();
+  return J_FORGE_BYTES(JOCTET *, p, count);
+}
+
+J_UNSAFE static INLINE JOCTET *
+jcmarker_output_cursor(JCM_OUTPUT_VIEW p)
+{
+  /* Store a plain public cursor without retaining the bounded view. */
+  return J_FORGE_SINGLE(JOCTET *, p);
+}
+
+/* Component arrays have num_components elements; keep iteration bounded. */
+J_UNSAFE static INLINE JCM_COMPONENT_VIEW
+jcmarker_component_view(jpeg_component_info *p, size_t count)
+{
+  static jpeg_component_info empty;
+
+  if (p == NULL) {
+    if (count != 0)
+      J_SAFE_ABORT();
+    p = &empty;
+  }
+  return J_FORGE_BIDI(jpeg_component_info *, p, count);
+}
+
+/* Keep the common-record cast inside the same opaque-prefix helper used by
+ * the allocator and marker-writer conversions.
+ */
+#undef ERREXIT
+#define ERREXIT(cinfo, code) \
+  ((cinfo)->err->msg_code = (code), \
+   (*(cinfo)->err->error_exit) (jcmarker_common(cinfo)))
+#undef ERREXIT1
+#define ERREXIT1(cinfo, code, p1) \
+  ((cinfo)->err->msg_code = (code), \
+   (cinfo)->err->msg_parm.i[0] = (p1), \
+   (*(cinfo)->err->error_exit) (jcmarker_common(cinfo)))
+#undef TRACEMS
+#define TRACEMS(cinfo, lvl, code) \
+  ((cinfo)->err->msg_code = (code), \
+   (*(cinfo)->err->emit_message) (jcmarker_common(cinfo), (lvl)))
+
 /*
  * Basic output routines.
  *
@@ -115,10 +218,16 @@ LOCAL(void)
 emit_byte(j_compress_ptr cinfo, int val)
 /* Emit a byte */
 {
-  struct jpeg_destination_mgr *dest = cinfo->dest;
+  struct jpeg_destination_mgr *dest = jcmarker_destination(cinfo);
+  JCM_OUTPUT_VIEW output;
 
-  *(dest->next_output_byte)++ = (JOCTET)val;
-  if (--dest->free_in_buffer == 0) {
+  output = jcmarker_output_view(dest->next_output_byte,
+                                dest->free_in_buffer);
+  output[0] = (JOCTET)val;
+  output++;
+  dest->next_output_byte = jcmarker_output_cursor(output);
+  dest->free_in_buffer--;
+  if (dest->free_in_buffer == 0) {
     if (!(*dest->empty_output_buffer) (cinfo))
       ERREXIT(cinfo, JERR_CANT_SUSPEND);
   }
@@ -155,9 +264,21 @@ emit_dqt(j_compress_ptr cinfo, int index)
   JQUANT_TBL *qtbl = cinfo->quant_tbl_ptrs[index];
   int prec;
   int i;
+#ifdef __SAFE_C__
+  const int * __bidi_indexable natural_order;
+#else
+  const int *natural_order;
+#endif
 
-  if (qtbl == NULL)
+  J_UNSAFE_BEGIN
+  /* DQT uses the first DCTSIZE2 entries of the global zigzag table. */
+  natural_order = J_FORGE_BIDI(const int *, jpeg_natural_order, DCTSIZE2);
+  J_UNSAFE_END;
+
+  if (qtbl == NULL) {
     ERREXIT1(cinfo, JERR_NO_QUANT_TABLE, index);
+    J_SAFE_ABORT();
+  }
 
   prec = 0;
   for (i = 0; i < DCTSIZE2; i++) {
@@ -174,7 +295,7 @@ emit_dqt(j_compress_ptr cinfo, int index)
 
     for (i = 0; i < DCTSIZE2; i++) {
       /* The table entries must be emitted in zigzag order. */
-      unsigned int qval = qtbl->quantval[jpeg_natural_order[i]];
+      unsigned int qval = qtbl->quantval[natural_order[i]];
       if (prec)
         emit_byte(cinfo, (int)(qval >> 8));
       emit_byte(cinfo, (int)(qval & 0xFF));
@@ -201,8 +322,10 @@ emit_dht(j_compress_ptr cinfo, int index, boolean is_ac)
     htbl = cinfo->dc_huff_tbl_ptrs[index];
   }
 
-  if (htbl == NULL)
+  if (htbl == NULL) {
     ERREXIT1(cinfo, JERR_NO_HUFF_TABLE, index);
+    J_SAFE_ABORT();
+  }
 
   if (!htbl->sent_table) {
     emit_marker(cinfo, M_DHT);
@@ -242,6 +365,8 @@ emit_dac(j_compress_ptr cinfo)
 
   for (i = 0; i < cinfo->comps_in_scan; i++) {
     compptr = cinfo->cur_comp_info[i];
+    if (compptr == NULL)
+      J_SAFE_ABORT();
     /* DC needs no table for refinement scan */
     if (cinfo->Ss == 0 && cinfo->Ah == 0)
       dc_in_use[compptr->dc_tbl_no] = 1;
@@ -292,6 +417,7 @@ emit_sof(j_compress_ptr cinfo, JPEG_MARKER code)
 {
   int ci;
   jpeg_component_info *compptr;
+  JCM_COMPONENT_VIEW comp_info_view;
 
   emit_marker(cinfo, code);
 
@@ -307,7 +433,9 @@ emit_sof(j_compress_ptr cinfo, JPEG_MARKER code)
 
   emit_byte(cinfo, cinfo->num_components);
 
-  for (ci = 0, compptr = cinfo->comp_info; ci < cinfo->num_components;
+  comp_info_view = jcmarker_component_view(cinfo->comp_info,
+                                            cinfo->num_components);
+  for (ci = 0, compptr = comp_info_view; ci < cinfo->num_components;
        ci++, compptr++) {
     emit_byte(cinfo, compptr->component_id);
     emit_byte(cinfo, (compptr->h_samp_factor << 4) + compptr->v_samp_factor);
@@ -331,6 +459,8 @@ emit_sos(j_compress_ptr cinfo)
 
   for (i = 0; i < cinfo->comps_in_scan; i++) {
     compptr = cinfo->cur_comp_info[i];
+    if (compptr == NULL)
+      J_SAFE_ABORT();
     emit_byte(cinfo, compptr->component_id);
 
     /* We emit 0 for unused field(s); this is recommended by the P&M text
@@ -475,7 +605,7 @@ write_marker_byte(j_compress_ptr cinfo, int val)
 METHODDEF(void)
 write_file_header(j_compress_ptr cinfo)
 {
-  my_marker_ptr marker = (my_marker_ptr)cinfo->marker;
+  my_marker_ptr marker = jcmarker_private_from_pub(cinfo->marker);
 
   emit_marker(cinfo, M_SOI);    /* first the SOI */
 
@@ -503,12 +633,16 @@ write_frame_header(j_compress_ptr cinfo)
   int ci, prec = 0;
   boolean is_baseline;
   jpeg_component_info *compptr;
+  JCM_COMPONENT_VIEW comp_info_view;
+
+  comp_info_view = jcmarker_component_view(cinfo->comp_info,
+                                            cinfo->num_components);
 
   if (!cinfo->master->lossless) {
     /* Emit DQT for each quantization table.
      * Note that emit_dqt() suppresses any duplicate tables.
      */
-    for (ci = 0, compptr = cinfo->comp_info; ci < cinfo->num_components;
+    for (ci = 0, compptr = comp_info_view; ci < cinfo->num_components;
          ci++, compptr++) {
       prec += emit_dqt(cinfo, compptr->quant_tbl_no);
     }
@@ -523,7 +657,7 @@ write_frame_header(j_compress_ptr cinfo)
     is_baseline = FALSE;
   } else {
     is_baseline = TRUE;
-    for (ci = 0, compptr = cinfo->comp_info; ci < cinfo->num_components;
+    for (ci = 0, compptr = comp_info_view; ci < cinfo->num_components;
          ci++, compptr++) {
       if (compptr->dc_tbl_no > 1 || compptr->ac_tbl_no > 1)
         is_baseline = FALSE;
@@ -563,7 +697,7 @@ write_frame_header(j_compress_ptr cinfo)
 METHODDEF(void)
 write_scan_header(j_compress_ptr cinfo)
 {
-  my_marker_ptr marker = (my_marker_ptr)cinfo->marker;
+  my_marker_ptr marker = jcmarker_private_from_pub(cinfo->marker);
   int i;
   jpeg_component_info *compptr;
 
@@ -579,6 +713,8 @@ write_scan_header(j_compress_ptr cinfo)
      */
     for (i = 0; i < cinfo->comps_in_scan; i++) {
       compptr = cinfo->cur_comp_info[i];
+      if (compptr == NULL)
+        J_SAFE_ABORT();
       /* DC needs no table for refinement scan */
       if ((cinfo->Ss == 0 && cinfo->Ah == 0) || cinfo->master->lossless)
         emit_dht(cinfo, compptr->dc_tbl_no, FALSE);
@@ -654,10 +790,10 @@ jinit_marker_writer(j_compress_ptr cinfo)
   my_marker_ptr marker;
 
   /* Create the subobject */
-  marker = (my_marker_ptr)
-    (*cinfo->mem->alloc_small) ((j_common_ptr)cinfo, JPOOL_IMAGE,
-                                sizeof(my_marker_writer));
-  cinfo->marker = (struct jpeg_marker_writer *)marker;
+  marker = jcmarker_private_from_void(
+    (*jcmarker_mem(cinfo)->alloc_small)(jcmarker_common(cinfo), JPOOL_IMAGE,
+      sizeof(my_marker_writer)));
+  cinfo->marker = jcmarker_pub_from_private(marker);
   /* Initialize method pointers */
   marker->pub.write_file_header = write_file_header;
   marker->pub.write_frame_header = write_frame_header;

@@ -28,6 +28,51 @@
 #include "../simd/jsimdconst.h"
 #endif
 
+/* The common record is the ABI prefix of jpeg_compress_struct. */
+J_UNSAFE static INLINE j_common_ptr
+jcapimin_common(j_compress_ptr cinfo)
+{
+  return (j_common_ptr)cinfo;
+}
+
+J_UNSAFE static INLINE struct jpeg_comp_master *
+jcapimin_master_from_void(void *p)
+{
+  /* alloc_small returned one private master object. */
+  return (struct jpeg_comp_master *)p;
+}
+
+/* The allocator returns storage for exactly one my_comp_master object. */
+static INLINE void
+jcapimin_zero_master(void *p)
+{
+#ifdef __SAFE_C__
+  void * __bidi_indexable view;
+#else
+  void *view;
+#endif
+  J_UNSAFE_BEGIN
+   view = J_FORGE_BYTES(void *, p, sizeof(my_comp_master));
+  memset(view, 0, sizeof(my_comp_master));
+  J_UNSAFE_END;
+}
+
+#undef ERREXIT
+#define ERREXIT(cinfo, code) \
+  ((cinfo)->err->msg_code = (code), \
+   (*(cinfo)->err->error_exit) (jcapimin_common(cinfo)))
+#undef ERREXIT1
+#define ERREXIT1(cinfo, code, p1) \
+  ((cinfo)->err->msg_code = (code), \
+   (cinfo)->err->msg_parm.i[0] = (p1), \
+   (*(cinfo)->err->error_exit) (jcapimin_common(cinfo)))
+#undef ERREXIT2
+#define ERREXIT2(cinfo, code, p1, p2) \
+  ((cinfo)->err->msg_code = (code), \
+   (cinfo)->err->msg_parm.i[0] = (p1), \
+   (cinfo)->err->msg_parm.i[1] = (p2), \
+   (*(cinfo)->err->error_exit) (jcapimin_common(cinfo)))
+
 
 /*
  * Initialization of a JPEG compression object.
@@ -38,6 +83,7 @@ GLOBAL(void)
 jpeg_CreateCompress(j_compress_ptr cinfo, int version, size_t structsize)
 {
   int i;
+  void *J_SINGLE master_mem;
 
   /* Guard against version mismatches between library and caller. */
   cinfo->mem = NULL;            /* so jpeg_destroy knows mem mgr not called */
@@ -55,7 +101,7 @@ jpeg_CreateCompress(j_compress_ptr cinfo, int version, size_t structsize)
    */
   {
     struct jpeg_error_mgr *err = cinfo->err;
-    void *client_data = cinfo->client_data; /* ignore Purify complaint here */
+    void *J_SINGLE client_data = cinfo->client_data; /* ignore Purify complaint here */
     memset(cinfo, 0, sizeof(struct jpeg_compress_struct));
     cinfo->err = err;
     cinfo->client_data = client_data;
@@ -63,7 +109,9 @@ jpeg_CreateCompress(j_compress_ptr cinfo, int version, size_t structsize)
   cinfo->is_decompressor = FALSE;
 
   /* Initialize a memory manager instance for this object */
-  jinit_memory_mgr((j_common_ptr)cinfo);
+  jinit_memory_mgr(jcapimin_common(cinfo));
+  if (cinfo->mem == NULL)
+    J_SAFE_ABORT();
 
   /* Zero out pointers to permanent structures. */
   cinfo->progress = NULL;
@@ -102,10 +150,10 @@ jpeg_CreateCompress(j_compress_ptr cinfo, int version, size_t structsize)
   /* The master struct is used to store extension parameters, so we allocate it
    * here.
    */
-  cinfo->master = (struct jpeg_comp_master *)
-      (*cinfo->mem->alloc_small) ((j_common_ptr)cinfo, JPOOL_PERMANENT,
-                                  sizeof(my_comp_master));
-  memset(cinfo->master, 0, sizeof(my_comp_master));
+  master_mem = (*cinfo->mem->alloc_small)
+    (jcapimin_common(cinfo), JPOOL_PERMANENT, sizeof(my_comp_master));
+  jcapimin_zero_master(master_mem);
+  cinfo->master = jcapimin_master_from_void(master_mem);
 #ifdef WITH_SIMD
   cinfo->master->simd_support = JSIMD_UNDEFINED;
 #ifndef WITH_SIMDE
@@ -122,7 +170,7 @@ jpeg_CreateCompress(j_compress_ptr cinfo, int version, size_t structsize)
 GLOBAL(void)
 jpeg_destroy_compress(j_compress_ptr cinfo)
 {
-  jpeg_destroy((j_common_ptr)cinfo); /* use common routine */
+  jpeg_destroy(jcapimin_common(cinfo)); /* use common routine */
 }
 
 
@@ -134,7 +182,7 @@ jpeg_destroy_compress(j_compress_ptr cinfo)
 GLOBAL(void)
 jpeg_abort_compress(j_compress_ptr cinfo)
 {
-  jpeg_abort((j_common_ptr)cinfo); /* use common routine */
+  jpeg_abort(jcapimin_common(cinfo)); /* use common routine */
 }
 
 
@@ -198,7 +246,7 @@ jpeg_finish_compress(j_compress_ptr cinfo)
       if (cinfo->progress != NULL) {
         cinfo->progress->pass_counter = (long)iMCU_row;
         cinfo->progress->pass_limit = (long)cinfo->total_iMCU_rows;
-        (*cinfo->progress->progress_monitor) ((j_common_ptr)cinfo);
+        (*cinfo->progress->progress_monitor) (jcapimin_common(cinfo));
       }
       /* We bypass the main controller and invoke coef controller directly;
        * all work is being done from the coefficient buffer.
@@ -228,9 +276,11 @@ jpeg_finish_compress(j_compress_ptr cinfo)
   }
   /* Write EOI, do final cleanup */
   (*cinfo->marker->write_file_trailer) (cinfo);
+  if (cinfo->dest == NULL)
+    J_SAFE_ABORT();
   (*cinfo->dest->term_destination) (cinfo);
   /* We can use jpeg_abort to release memory and reset global_state */
-  jpeg_abort((j_common_ptr)cinfo);
+  jpeg_abort(jcapimin_common(cinfo));
 }
 
 
@@ -246,6 +296,7 @@ jpeg_write_marker(j_compress_ptr cinfo, int marker, const JOCTET *dataptr,
                   unsigned int datalen)
 {
   void (*write_marker_byte) (j_compress_ptr info, int val);
+  unsigned int i;
 
   if (cinfo->next_scanline != 0 ||
       (cinfo->global_state != CSTATE_SCANNING &&
@@ -255,9 +306,18 @@ jpeg_write_marker(j_compress_ptr cinfo, int marker, const JOCTET *dataptr,
 
   (*cinfo->marker->write_marker_header) (cinfo, marker, datalen);
   write_marker_byte = cinfo->marker->write_marker_byte; /* copy for speed */
-  while (datalen--) {
-    (*write_marker_byte) (cinfo, *dataptr);
-    dataptr++;
+  if (datalen != 0) {
+#ifdef __SAFE_C__
+    const JOCTET * __bidi_indexable data;
+#else
+    const JOCTET *data;
+#endif
+    /* The API supplies datalen bytes at dataptr. */
+    J_UNSAFE_BEGIN
+     data = J_FORGE_BYTES(const JOCTET *, dataptr, datalen);
+    J_UNSAFE_END;
+    for (i = 0; i < datalen; i++)
+      (*write_marker_byte) (cinfo, data[i]);
   }
 }
 
@@ -310,7 +370,9 @@ jpeg_write_tables(j_compress_ptr cinfo)
     ERREXIT1(cinfo, JERR_BAD_STATE, cinfo->global_state);
 
   /* (Re)initialize error mgr and destination modules */
-  (*cinfo->err->reset_error_mgr) ((j_common_ptr)cinfo);
+  if (cinfo->dest == NULL)
+    J_SAFE_ABORT();
+  (*cinfo->err->reset_error_mgr) (jcapimin_common(cinfo));
   (*cinfo->dest->init_destination) (cinfo);
   /* Initialize the marker writer ... bit of a crock to do it here. */
   jinit_marker_writer(cinfo);

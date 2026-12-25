@@ -26,13 +26,142 @@
 
 #include "jinclude.h"
 #include "jdsample.h"
-#ifdef WITH_SIMD
+#include <stdint.h>
+#if J_SIMD_ENABLED
 #include "../simd/jsimd.h"
 #endif
 #include "jpegapicomp.h"
 #ifdef WITH_PROFILE
 #include "tjutil.h"
 #endif
+
+/* The common record is the ABI prefix of jpeg_decompress_struct. */
+J_UNSAFE static INLINE j_common_ptr
+jdsample_common(j_decompress_ptr cinfo)
+{
+  return (j_common_ptr)cinfo;
+}
+
+/* Private and public upsamplers share an ABI prefix. */
+J_UNSAFE static INLINE my_upsample_ptr
+jdsample_upsample(struct jpeg_upsampler *p)
+{
+  return (my_upsample_ptr)p;
+}
+
+J_UNSAFE static INLINE my_upsample_ptr
+jdsample_upsample_from_void(void *p)
+{
+  return (my_upsample_ptr)p;
+}
+
+static INLINE struct jpeg_memory_mgr *
+jdsample_mem(j_decompress_ptr cinfo)
+{
+  if (cinfo->mem == NULL)
+    J_SAFE_ABORT();
+  return cinfo->mem;
+}
+
+#ifdef __SAFE_C__
+typedef jpeg_component_info * __bidi_indexable jdsample_component_view;
+typedef _JSAMPROW * __bidi_indexable jdsample_row_array_view;
+typedef _JSAMPLE * __bidi_indexable jdsample_sample_view;
+typedef _JSAMPARRAY * __bidi_indexable jdsample_image_view;
+#else
+typedef jpeg_component_info *jdsample_component_view;
+typedef _JSAMPROW *jdsample_row_array_view;
+typedef _JSAMPLE *jdsample_sample_view;
+typedef _JSAMPARRAY *jdsample_image_view;
+#endif
+
+J_UNSAFE static INLINE jdsample_component_view
+jdsample_components(j_decompress_ptr cinfo)
+{
+  if (cinfo->comp_info == NULL || cinfo->num_components <= 0)
+    J_SAFE_ABORT();
+  return J_FORGE_BIDI(jpeg_component_info *, cinfo->comp_info,
+                      (size_t)cinfo->num_components);
+}
+
+J_UNSAFE static INLINE jdsample_image_view
+jdsample_images(_JSAMPIMAGE p, size_t count)
+{
+  return J_FORGE_BIDI(_JSAMPARRAY *, p, count);
+}
+
+J_UNSAFE static INLINE jdsample_row_array_view
+jdsample_rows(_JSAMPARRAY p, size_t count)
+{
+  return J_FORGE_BIDI(_JSAMPROW *, p, count);
+}
+
+J_UNSAFE static INLINE jdsample_sample_view
+jdsample_samples(_JSAMPROW p, size_t count)
+{
+  return J_FORGE_BIDI(_JSAMPLE *, p, count);
+}
+
+/* Upsampler rows are allocated rounded up to the horizontal MCU factor. */
+static INLINE size_t
+jdsample_output_row_width(j_decompress_ptr cinfo)
+{
+  return (size_t)jround_up((long)cinfo->output_width,
+                           (long)cinfo->max_h_samp_factor);
+}
+
+/* Input row arrays may expose a context cursor with negative adjacent rows.
+ * The stored cursor has no bounds, so load the row-pointer slot using the main
+ * controller's context contract, then forge exactly the requested sample row.
+ * This is the trust boundary that plain pointer arithmetic cannot express. */
+J_UNSAFE static INLINE jdsample_sample_view
+jdsample_input_row(_JSAMPARRAY input, int row, size_t width)
+{
+  intptr_t address = (intptr_t)input + (intptr_t)row * sizeof(_JSAMPROW);
+  _JSAMPROW *slot = J_FORGE_SINGLE(_JSAMPROW *, (void *)address);
+  _JSAMPROW p = *slot;
+  if (p == NULL)
+    J_SAFE_ABORT();
+  return J_FORGE_BIDI(_JSAMPLE *, p, width);
+}
+
+J_UNSAFE static INLINE _JSAMPARRAY
+jdsample_offset_rows(_JSAMPARRAY p, intptr_t offset)
+{
+  intptr_t address = (intptr_t)p + offset * sizeof(_JSAMPROW);
+  return J_FORGE_SINGLE(_JSAMPARRAY, (void *)address);
+}
+
+J_UNSAFE static INLINE _JSAMPARRAY *
+jdsample_color_at(my_upsample_ptr upsample, int ci, int components)
+{
+  jdsample_image_view color = J_FORGE_BIDI
+    (_JSAMPARRAY *, upsample->color_buf, (size_t)components);
+  return &color[ci];
+}
+
+J_UNSAFE static INLINE void
+jdsample_clear_output(_JSAMPARRAY *p)
+{
+  /* The no-op method deliberately invalidates the caller's color buffer. */
+  *p = NULL;
+}
+
+J_UNSAFE static INLINE _JSAMPARRAY
+jdsample_sarray_from_sarray(JSAMPARRAY p, size_t count)
+{
+  return J_FORGE_BIDI(_JSAMPROW *, p, count);
+}
+
+#undef ERREXIT
+#define ERREXIT(cinfo, code) \
+  ((cinfo)->err->msg_code = (code), \
+   (*(cinfo)->err->error_exit) (jdsample_common(cinfo)))
+#undef ERREXIT1
+#define ERREXIT1(cinfo, code, p1) \
+  ((cinfo)->err->msg_code = (code), \
+   (cinfo)->err->msg_parm.i[0] = (p1), \
+   (*(cinfo)->err->error_exit) (jdsample_common(cinfo)))
 
 
 
@@ -45,7 +174,7 @@
 METHODDEF(void)
 start_pass_upsample(j_decompress_ptr cinfo)
 {
-  my_upsample_ptr upsample = (my_upsample_ptr)cinfo->upsample;
+  my_upsample_ptr upsample = jdsample_upsample(cinfo->upsample);
 
   /* Mark the conversion buffer empty */
   upsample->next_row_out = cinfo->max_v_samp_factor;
@@ -68,15 +197,29 @@ sep_upsample(j_decompress_ptr cinfo, _JSAMPIMAGE input_buf,
              _JSAMPARRAY output_buf, JDIMENSION *out_row_ctr,
              JDIMENSION out_rows_avail)
 {
-  my_upsample_ptr upsample = (my_upsample_ptr)cinfo->upsample;
+  my_upsample_ptr upsample = jdsample_upsample(cinfo->upsample);
   int ci;
   jpeg_component_info *compptr;
   JDIMENSION num_rows;
+  JDIMENSION out_offset;
+  jdsample_component_view components;
+  jdsample_image_view input;
+  jdsample_row_array_view output;
 
+  if (in_row_group_ctr == NULL || out_row_ctr == NULL ||
+      input_buf == NULL || output_buf == NULL)
+    J_SAFE_ABORT();
+  components = jdsample_components(cinfo);
+  input = jdsample_images(input_buf, (size_t)cinfo->num_components);
+  output = jdsample_rows(output_buf, out_rows_avail);
+  out_offset = *out_row_ctr;
   /* Fill the conversion buffer, if it's empty */
   if (upsample->next_row_out >= cinfo->max_v_samp_factor) {
-    for (ci = 0, compptr = cinfo->comp_info; ci < cinfo->num_components;
-         ci++, compptr++) {
+    for (ci = 0; ci < cinfo->num_components; ci++) {
+      _JSAMPARRAY input_cursor;
+      compptr = &components[ci];
+      input_cursor = jdsample_offset_rows
+        (input[ci], (intptr_t)(*in_row_group_ctr * upsample->rowgroup_height[ci]));
       /* Invoke per-component upsample method.  Notice we pass a POINTER
        * to color_buf[ci], so that fullsize_upsample can change it.
        */
@@ -84,8 +227,7 @@ sep_upsample(j_decompress_ptr cinfo, _JSAMPIMAGE input_buf,
       cinfo->master->start = getTime();
 #endif
       (*upsample->methods[ci]) (cinfo, compptr,
-        input_buf[ci] + (*in_row_group_ctr * upsample->rowgroup_height[ci]),
-        upsample->color_buf + ci);
+        input_cursor, jdsample_color_at(upsample, ci, cinfo->num_components));
 #ifdef WITH_PROFILE
       cinfo->master->upsample_elapsed += getTime() - cinfo->master->start;
       cinfo->master->upsample_msamples +=
@@ -112,9 +254,11 @@ sep_upsample(j_decompress_ptr cinfo, _JSAMPIMAGE input_buf,
 #ifdef WITH_PROFILE
   cinfo->master->start = getTime();
 #endif
+  if (cinfo->cconvert == NULL)
+    J_SAFE_ABORT();
   (*cinfo->cconvert->_color_convert) (cinfo, upsample->color_buf,
                                       (JDIMENSION)upsample->next_row_out,
-                                      output_buf + *out_row_ctr,
+                                      output + out_offset,
                                       (int)num_rows);
 #ifdef WITH_PROFILE
   cinfo->master->cconvert_elapsed += getTime() - cinfo->master->start;
@@ -162,7 +306,7 @@ METHODDEF(void)
 noop_upsample(j_decompress_ptr cinfo, jpeg_component_info *compptr,
               _JSAMPARRAY input_data, _JSAMPARRAY *output_data_ptr)
 {
-  *output_data_ptr = NULL;      /* safety check */
+  jdsample_clear_output(output_data_ptr);
 }
 
 
@@ -181,33 +325,41 @@ METHODDEF(void)
 int_upsample(j_decompress_ptr cinfo, jpeg_component_info *compptr,
              _JSAMPARRAY input_data, _JSAMPARRAY *output_data_ptr)
 {
-  my_upsample_ptr upsample = (my_upsample_ptr)cinfo->upsample;
+  my_upsample_ptr upsample = jdsample_upsample(cinfo->upsample);
   _JSAMPARRAY output_data = *output_data_ptr;
-  register _JSAMPROW inptr, outptr;
+  jdsample_row_array_view output;
+  jdsample_sample_view in, out;
   register _JSAMPLE invalue;
   register int h;
-  _JSAMPROW outend;
   int h_expand, v_expand;
   int inrow, outrow;
+  int out_col;
+  size_t in_col, input_width;
 
   h_expand = upsample->h_expand[compptr->component_index];
   v_expand = upsample->v_expand[compptr->component_index];
+  if (output_data == NULL)
+    J_SAFE_ABORT();
+  output = jdsample_rows(output_data, (size_t)cinfo->max_v_samp_factor);
+  input_width = ((size_t)cinfo->output_width + (size_t)h_expand - 1) /
+    (size_t)h_expand;
 
   inrow = outrow = 0;
   while (outrow < cinfo->max_v_samp_factor) {
     /* Generate one output row with proper horizontal expansion */
-    inptr = input_data[inrow];
-    outptr = output_data[outrow];
-    outend = outptr + cinfo->output_width;
-    while (outptr < outend) {
-      invalue = *inptr++;
-      for (h = h_expand; h > 0; h--) {
-        *outptr++ = invalue;
+    in = jdsample_input_row(input_data, inrow, input_width);
+    out = jdsample_samples(output[outrow], jdsample_output_row_width(cinfo));
+    in_col = 0;
+    out_col = 0;
+    while (out_col < cinfo->output_width) {
+      invalue = in[in_col++];
+      for (h = 0; h < h_expand && out_col < cinfo->output_width; h++) {
+        out[out_col++] = invalue;
       }
     }
     /* Generate any additional output rows by duplicating the first one */
     if (v_expand > 1) {
-      _jcopy_sample_rows(output_data, outrow, output_data, outrow + 1,
+      _jcopy_sample_rows(output, outrow, output, outrow + 1,
                          v_expand - 1, cinfo->output_width);
     }
     inrow++;
@@ -226,19 +378,25 @@ h2v1_upsample(j_decompress_ptr cinfo, jpeg_component_info *compptr,
               _JSAMPARRAY input_data, _JSAMPARRAY *output_data_ptr)
 {
   _JSAMPARRAY output_data = *output_data_ptr;
-  register _JSAMPROW inptr, outptr;
+  jdsample_row_array_view output;
+  jdsample_sample_view in, out;
   register _JSAMPLE invalue;
-  _JSAMPROW outend;
   int inrow;
+  int col;
+  size_t input_width;
 
+  if (output_data == NULL)
+    J_SAFE_ABORT();
+  output = jdsample_rows(output_data, (size_t)cinfo->max_v_samp_factor);
+  input_width = ((size_t)cinfo->output_width + 1) / 2;
   for (inrow = 0; inrow < cinfo->max_v_samp_factor; inrow++) {
-    inptr = input_data[inrow];
-    outptr = output_data[inrow];
-    outend = outptr + cinfo->output_width;
-    while (outptr < outend) {
-      invalue = *inptr++;
-      *outptr++ = invalue;
-      *outptr++ = invalue;
+    in = jdsample_input_row(input_data, inrow, input_width);
+    out = jdsample_samples(output[inrow], jdsample_output_row_width(cinfo));
+    for (col = 0; col < cinfo->output_width; col += 2) {
+      invalue = in[col / 2];
+      out[col] = invalue;
+      if (col + 1 < cinfo->output_width)
+        out[col + 1] = invalue;
     }
   }
 }
@@ -254,23 +412,30 @@ h2v2_upsample(j_decompress_ptr cinfo, jpeg_component_info *compptr,
               _JSAMPARRAY input_data, _JSAMPARRAY *output_data_ptr)
 {
   _JSAMPARRAY output_data = *output_data_ptr;
-  register _JSAMPROW inptr, outptr;
+  jdsample_row_array_view output;
+  jdsample_sample_view in, out;
   register _JSAMPLE invalue;
-  _JSAMPROW outend;
   int inrow, outrow;
+  int col;
+  size_t input_width;
 
+  if (output_data == NULL)
+    J_SAFE_ABORT();
+  output = jdsample_rows(output_data, (size_t)cinfo->max_v_samp_factor);
+  input_width = ((size_t)cinfo->output_width + 1) / 2;
   inrow = outrow = 0;
   while (outrow < cinfo->max_v_samp_factor) {
-    inptr = input_data[inrow];
-    outptr = output_data[outrow];
-    outend = outptr + cinfo->output_width;
-    while (outptr < outend) {
-      invalue = *inptr++;
-      *outptr++ = invalue;
-      *outptr++ = invalue;
+    in = jdsample_input_row(input_data, inrow, input_width);
+    out = jdsample_samples(output[outrow], jdsample_output_row_width(cinfo));
+    for (col = 0; col < cinfo->output_width; col += 2) {
+      invalue = in[col / 2];
+      out[col] = invalue;
+      if (col + 1 < cinfo->output_width)
+        out[col + 1] = invalue;
     }
-    _jcopy_sample_rows(output_data, outrow, output_data, outrow + 1, 1,
-                       cinfo->output_width);
+    if (outrow + 1 < cinfo->max_v_samp_factor)
+      _jcopy_sample_rows(output, outrow, output, outrow + 1, 1,
+                         cinfo->output_width);
     inrow++;
     outrow += 2;
   }
@@ -297,30 +462,38 @@ h2v1_fancy_upsample(j_decompress_ptr cinfo, jpeg_component_info *compptr,
                     _JSAMPARRAY input_data, _JSAMPARRAY *output_data_ptr)
 {
   _JSAMPARRAY output_data = *output_data_ptr;
-  register _JSAMPROW inptr, outptr;
+  jdsample_row_array_view output;
+  jdsample_sample_view in, out;
   register int invalue;
   register JDIMENSION colctr;
   int inrow;
+  size_t in_pos, out_pos;
 
+  if (output_data == NULL)
+    J_SAFE_ABORT();
+  output = jdsample_rows(output_data, (size_t)cinfo->max_v_samp_factor);
   for (inrow = 0; inrow < cinfo->max_v_samp_factor; inrow++) {
-    inptr = input_data[inrow];
-    outptr = output_data[inrow];
+    in = jdsample_input_row(input_data, inrow,
+                            (size_t)compptr->downsampled_width);
+    out = jdsample_samples(output[inrow], jdsample_output_row_width(cinfo));
     /* Special case for first column */
-    invalue = *inptr++;
-    *outptr++ = (_JSAMPLE)invalue;
-    *outptr++ = (_JSAMPLE)((invalue * 3 + inptr[0] + 2) >> 2);
+    invalue = in[0];
+    in_pos = 1;
+    out_pos = 0;
+    out[out_pos++] = (_JSAMPLE)invalue;
+    out[out_pos++] = (_JSAMPLE)((invalue * 3 + in[1] + 2) >> 2);
 
     for (colctr = compptr->downsampled_width - 2; colctr > 0; colctr--) {
       /* General case: 3/4 * nearer component + 1/4 * further component */
-      invalue = (*inptr++) * 3;
-      *outptr++ = (_JSAMPLE)((invalue + inptr[-2] + 1) >> 2);
-      *outptr++ = (_JSAMPLE)((invalue + inptr[0] + 2) >> 2);
+      invalue = in[in_pos++] * 3;
+      out[out_pos++] = (_JSAMPLE)((invalue + in[in_pos - 2] + 1) >> 2);
+      out[out_pos++] = (_JSAMPLE)((invalue + in[in_pos] + 2) >> 2);
     }
 
     /* Special case for last column */
-    invalue = *inptr;
-    *outptr++ = (_JSAMPLE)((invalue * 3 + inptr[-1] + 1) >> 2);
-    *outptr++ = (_JSAMPLE)invalue;
+    invalue = in[in_pos];
+    out[out_pos++] = (_JSAMPLE)((invalue * 3 + in[in_pos - 1] + 1) >> 2);
+    out[out_pos] = (_JSAMPLE)invalue;
   }
 }
 
@@ -337,7 +510,8 @@ h1v2_fancy_upsample(j_decompress_ptr cinfo, jpeg_component_info *compptr,
                     _JSAMPARRAY input_data, _JSAMPARRAY *output_data_ptr)
 {
   _JSAMPARRAY output_data = *output_data_ptr;
-  _JSAMPROW inptr0, inptr1, outptr;
+  jdsample_row_array_view output;
+  jdsample_sample_view in0, in1, out;
 #if BITS_IN_JSAMPLE == 8
   int thiscolsum, bias;
 #else
@@ -346,23 +520,30 @@ h1v2_fancy_upsample(j_decompress_ptr cinfo, jpeg_component_info *compptr,
   JDIMENSION colctr;
   int inrow, outrow, v;
 
+  if (output_data == NULL)
+    J_SAFE_ABORT();
+  output = jdsample_rows(output_data, (size_t)cinfo->max_v_samp_factor);
   inrow = outrow = 0;
   while (outrow < cinfo->max_v_samp_factor) {
     for (v = 0; v < 2; v++) {
       /* inptr0 points to nearest input row, inptr1 points to next nearest */
-      inptr0 = input_data[inrow];
+      in0 = jdsample_input_row(input_data, inrow,
+                               (size_t)compptr->downsampled_width);
       if (v == 0) {             /* next nearest is row above */
-        inptr1 = input_data[inrow - 1];
+        in1 = jdsample_input_row(input_data, inrow - 1,
+                                 (size_t)compptr->downsampled_width);
         bias = 1;
       } else {                  /* next nearest is row below */
-        inptr1 = input_data[inrow + 1];
+        in1 = jdsample_input_row(input_data, inrow + 1,
+                                 (size_t)compptr->downsampled_width);
         bias = 2;
       }
-      outptr = output_data[outrow++];
+      out = jdsample_samples(output[outrow], jdsample_output_row_width(cinfo));
+      outrow++;
 
       for (colctr = 0; colctr < compptr->downsampled_width; colctr++) {
-        thiscolsum = (*inptr0++) * 3 + (*inptr1++);
-        *outptr++ = (_JSAMPLE)((thiscolsum + bias) >> 2);
+        thiscolsum = in0[colctr] * 3 + in1[colctr];
+        out[colctr] = (_JSAMPLE)((thiscolsum + bias) >> 2);
       }
     }
     inrow++;
@@ -383,7 +564,8 @@ h2v2_fancy_upsample(j_decompress_ptr cinfo, jpeg_component_info *compptr,
                     _JSAMPARRAY input_data, _JSAMPARRAY *output_data_ptr)
 {
   _JSAMPARRAY output_data = *output_data_ptr;
-  register _JSAMPROW inptr0, inptr1, outptr;
+  jdsample_row_array_view output;
+  jdsample_sample_view in0, in1, out;
 #if BITS_IN_JSAMPLE == 8
   register int thiscolsum, lastcolsum, nextcolsum;
 #else
@@ -391,38 +573,48 @@ h2v2_fancy_upsample(j_decompress_ptr cinfo, jpeg_component_info *compptr,
 #endif
   register JDIMENSION colctr;
   int inrow, outrow, v;
+  size_t in_pos, out_pos;
 
+  if (output_data == NULL)
+    J_SAFE_ABORT();
+  output = jdsample_rows(output_data, (size_t)cinfo->max_v_samp_factor);
   inrow = outrow = 0;
   while (outrow < cinfo->max_v_samp_factor) {
     for (v = 0; v < 2; v++) {
       /* inptr0 points to nearest input row, inptr1 points to next nearest */
-      inptr0 = input_data[inrow];
+      in0 = jdsample_input_row(input_data, inrow,
+                               (size_t)compptr->downsampled_width);
       if (v == 0)               /* next nearest is row above */
-        inptr1 = input_data[inrow - 1];
+        in1 = jdsample_input_row(input_data, inrow - 1,
+                                 (size_t)compptr->downsampled_width);
       else                      /* next nearest is row below */
-        inptr1 = input_data[inrow + 1];
-      outptr = output_data[outrow++];
-
+        in1 = jdsample_input_row(input_data, inrow + 1,
+                                 (size_t)compptr->downsampled_width);
+      out = jdsample_samples(output[outrow], jdsample_output_row_width(cinfo));
+      outrow++;
       /* Special case for first column */
-      thiscolsum = (*inptr0++) * 3 + (*inptr1++);
-      nextcolsum = (*inptr0++) * 3 + (*inptr1++);
-      *outptr++ = (_JSAMPLE)((thiscolsum * 4 + 8) >> 4);
-      *outptr++ = (_JSAMPLE)((thiscolsum * 3 + nextcolsum + 7) >> 4);
+      thiscolsum = in0[0] * 3 + in1[0];
+      nextcolsum = in0[1] * 3 + in1[1];
+      out[0] = (_JSAMPLE)((thiscolsum * 4 + 8) >> 4);
+      out[1] = (_JSAMPLE)((thiscolsum * 3 + nextcolsum + 7) >> 4);
       lastcolsum = thiscolsum;  thiscolsum = nextcolsum;
+      in_pos = 2;
+      out_pos = 2;
 
       for (colctr = compptr->downsampled_width - 2; colctr > 0; colctr--) {
         /* General case: 3/4 * nearer component + 1/4 * further component in
          * each dimension, thus 9/16, 3/16, 3/16, 1/16 overall
          */
-        nextcolsum = (*inptr0++) * 3 + (*inptr1++);
-        *outptr++ = (_JSAMPLE)((thiscolsum * 3 + lastcolsum + 8) >> 4);
-        *outptr++ = (_JSAMPLE)((thiscolsum * 3 + nextcolsum + 7) >> 4);
+        nextcolsum = in0[in_pos] * 3 + in1[in_pos];
+        in_pos++;
+        out[out_pos++] = (_JSAMPLE)((thiscolsum * 3 + lastcolsum + 8) >> 4);
+        out[out_pos++] = (_JSAMPLE)((thiscolsum * 3 + nextcolsum + 7) >> 4);
         lastcolsum = thiscolsum;  thiscolsum = nextcolsum;
       }
 
       /* Special case for last column */
-      *outptr++ = (_JSAMPLE)((thiscolsum * 3 + lastcolsum + 8) >> 4);
-      *outptr++ = (_JSAMPLE)((thiscolsum * 4 + 7) >> 4);
+      out[out_pos++] = (_JSAMPLE)((thiscolsum * 3 + lastcolsum + 8) >> 4);
+      out[out_pos] = (_JSAMPLE)((thiscolsum * 4 + 7) >> 4);
     }
     inrow++;
   }
@@ -439,6 +631,7 @@ _jinit_upsampler(j_decompress_ptr cinfo)
   my_upsample_ptr upsample;
   int ci;
   jpeg_component_info *compptr;
+  jdsample_component_view components;
   boolean need_buffer, do_fancy;
   int h_in_group, v_in_group, h_out_group, v_out_group;
 
@@ -459,15 +652,15 @@ _jinit_upsampler(j_decompress_ptr cinfo)
   }
 
   if (!cinfo->master->jinit_upsampler_no_alloc) {
-    upsample = (my_upsample_ptr)
-      (*cinfo->mem->alloc_small) ((j_common_ptr)cinfo, JPOOL_IMAGE,
-                                  sizeof(my_upsampler));
-    cinfo->upsample = (struct jpeg_upsampler *)upsample;
+    upsample = jdsample_upsample_from_void
+      ((*jdsample_mem(cinfo)->alloc_small) (jdsample_common(cinfo), JPOOL_IMAGE,
+                                             sizeof(my_upsampler)));
+    cinfo->upsample = &upsample->pub;
     upsample->pub.start_pass = start_pass_upsample;
     upsample->pub._upsample = sep_upsample;
     upsample->pub.need_context_rows = FALSE; /* until we find out differently */
   } else
-    upsample = (my_upsample_ptr)cinfo->upsample;
+    upsample = jdsample_upsample(cinfo->upsample);
 
   if (cinfo->CCIR601_sampling)  /* this isn't supported */
     ERREXIT(cinfo, JERR_CCIR601_NOTIMPL);
@@ -480,8 +673,9 @@ _jinit_upsampler(j_decompress_ptr cinfo)
   /* Verify we can handle the sampling factors, select per-component methods,
    * and create storage as needed.
    */
-  for (ci = 0, compptr = cinfo->comp_info; ci < cinfo->num_components;
-       ci++, compptr++) {
+  components = jdsample_components(cinfo);
+  for (ci = 0; ci < cinfo->num_components; ci++) {
+    compptr = &components[ci];
     /* Compute size of an "input group" after IDCT scaling.  This many samples
      * are to be converted to max_h_samp_factor * max_v_samp_factor components.
      */
@@ -504,14 +698,14 @@ _jinit_upsampler(j_decompress_ptr cinfo)
     } else if (h_in_group * 2 == h_out_group && v_in_group == v_out_group) {
       /* Special cases for 2h1v upsampling */
       if (do_fancy && compptr->downsampled_width > 2) {
-#ifdef WITH_SIMD
+#if J_SIMD_ENABLED
         if (jsimd_set_h2v1_fancy_upsample(cinfo))
           upsample->methods[ci] = jsimd_h2v1_fancy_upsample;
         else
 #endif
           upsample->methods[ci] = h2v1_fancy_upsample;
       } else {
-#ifdef WITH_SIMD
+#if J_SIMD_ENABLED
         if (jsimd_set_h2v1_upsample(cinfo))
           upsample->methods[ci] = jsimd_h2v1_upsample;
         else
@@ -521,7 +715,7 @@ _jinit_upsampler(j_decompress_ptr cinfo)
     } else if (h_in_group == h_out_group &&
                v_in_group * 2 == v_out_group && do_fancy) {
       /* Non-fancy upsampling is handled by the generic method */
-#if defined(WITH_SIMD) && (SIMD_ARCHITECTURE == ARM64 || SIMD_ARCHITECTURE == ARM)
+#if J_SIMD_ENABLED && (SIMD_ARCHITECTURE == ARM64 || SIMD_ARCHITECTURE == ARM)
       if (jsimd_set_h1v2_fancy_upsample(cinfo))
         upsample->methods[ci] = jsimd_h1v2_fancy_upsample;
       else
@@ -532,7 +726,7 @@ _jinit_upsampler(j_decompress_ptr cinfo)
                v_in_group * 2 == v_out_group) {
       /* Special cases for 2h2v upsampling */
       if (do_fancy && compptr->downsampled_width > 2) {
-#ifdef WITH_SIMD
+#if J_SIMD_ENABLED
         if (jsimd_set_h2v2_fancy_upsample(cinfo))
           upsample->methods[ci] = jsimd_h2v2_fancy_upsample;
         else
@@ -540,7 +734,7 @@ _jinit_upsampler(j_decompress_ptr cinfo)
           upsample->methods[ci] = h2v2_fancy_upsample;
         upsample->pub.need_context_rows = TRUE;
       } else {
-#ifdef WITH_SIMD
+#if J_SIMD_ENABLED
         if (jsimd_set_h2v2_upsample(cinfo))
           upsample->methods[ci] = jsimd_h2v2_upsample;
         else
@@ -556,11 +750,13 @@ _jinit_upsampler(j_decompress_ptr cinfo)
     } else
       ERREXIT(cinfo, JERR_FRACT_SAMPLE_NOTIMPL);
     if (need_buffer && !cinfo->master->jinit_upsampler_no_alloc) {
-      upsample->color_buf[ci] = (_JSAMPARRAY)(*cinfo->mem->alloc_sarray)
-        ((j_common_ptr)cinfo, JPOOL_IMAGE,
-         (JDIMENSION)jround_up((long)cinfo->output_width,
-                               (long)cinfo->max_h_samp_factor),
-         (JDIMENSION)cinfo->max_v_samp_factor);
+      upsample->color_buf[ci] = jdsample_sarray_from_sarray
+        ((*jdsample_mem(cinfo)->alloc_sarray)
+         (jdsample_common(cinfo), JPOOL_IMAGE,
+          (JDIMENSION)jround_up((long)cinfo->output_width,
+                                (long)cinfo->max_h_samp_factor),
+          (JDIMENSION)cinfo->max_v_samp_factor),
+        (size_t)cinfo->max_v_samp_factor);
     }
   }
 }

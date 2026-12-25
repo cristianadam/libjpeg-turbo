@@ -52,9 +52,11 @@ ALIGN(16) static const int16_t jsimd_fdct_ifast_neon_consts[] = {
   F_0_382, F_0_541, F_0_707, F_0_306
 };
 
-HIDDEN void
-jsimd_fdct_ifast_neon(DCTELEM *data)
+HIDDEN J_SIMD_UNSAFE void
+jsimd_fdct_ifast_neon(DCTELEM *data_arg)
 {
+  /* A complete 8x8 DCT block is supplied by the core. */
+  jsimd_dct_elem data = data_arg;
   /* Load an 8x8 block of samples into Neon registers.  De-interleaving loads
    * are used, followed by vuzp to transpose the block such that we have a
    * column of samples per vector - allowing all rows to be processed at once.

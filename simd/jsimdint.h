@@ -31,6 +31,31 @@
 #include "../src/jchuff.h"
 #include "jsimdconst.h"
 
+/* Internal cursor types for the NEON trust boundaries.  The public SIMD ABI
+ * remains unchanged; these types are used only by local cursors inside
+ * __unsafe kernels.  Each level is annotated because JSAMPIMAGE is a
+ * pointer-to-pointer-to-pointer, and Safe C otherwise treats each level as a
+ * single-element view. */
+#ifdef __SAFE_C__
+typedef JSAMPROW J_UNSAFE_INDEXABLE jsimd_row;
+typedef jsimd_row * J_UNSAFE_INDEXABLE jsimd_rows;
+typedef jsimd_rows * J_UNSAFE_INDEXABLE jsimd_image;
+typedef DCTELEM * J_UNSAFE_INDEXABLE jsimd_dct_elem;
+typedef UDCTELEM * J_UNSAFE_INDEXABLE jsimd_udct_elem;
+typedef JCOEF * J_UNSAFE_INDEXABLE jsimd_coef;
+typedef JOCTET * J_UNSAFE_INDEXABLE jsimd_octet;
+typedef int16_t * J_UNSAFE_INDEXABLE jsimd_s16;
+#else
+typedef JSAMPROW jsimd_row;
+typedef jsimd_row *jsimd_rows;
+typedef jsimd_rows *jsimd_image;
+typedef DCTELEM *jsimd_dct_elem;
+typedef UDCTELEM *jsimd_udct_elem;
+typedef JCOEF *jsimd_coef;
+typedef JOCTET *jsimd_octet;
+typedef int16_t *jsimd_s16;
+#endif
+
 /* Get a bitmask of supported SIMD instruction sets */
 
 EXTERN(unsigned int) jpeg_simd_cpu_support(void);

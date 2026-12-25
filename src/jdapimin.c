@@ -30,6 +30,72 @@
 #endif
 
 
+/* The common record is the ABI prefix of jpeg_decompress_struct. */
+J_UNSAFE static INLINE j_common_ptr
+jdapimin_common(j_decompress_ptr cinfo)
+{
+  return (j_common_ptr)cinfo;
+}
+
+J_UNSAFE static INLINE struct jpeg_decomp_master *
+jdapimin_master_from_void(void *p)
+{
+  /* alloc_small returned one private master object. */
+  return (struct jpeg_decomp_master *)p;
+}
+
+/* The allocator returns storage for exactly one my_decomp_master object. */
+static INLINE void
+jdapimin_zero_master(void *p)
+{
+#ifdef __SAFE_C__
+  void * __bidi_indexable view;
+#else
+  void *view;
+#endif
+  J_UNSAFE_BEGIN
+  view = J_FORGE_BYTES(void *, p, sizeof(my_decomp_master));
+  memset(view, 0, sizeof(my_decomp_master));
+  J_UNSAFE_END;
+}
+
+static INLINE struct jpeg_source_mgr *
+jdapimin_source(j_decompress_ptr cinfo)
+{
+  struct jpeg_source_mgr *src = cinfo->src;
+  if (src == NULL)
+    J_SAFE_ABORT();
+  return src;
+}
+
+#undef ERREXIT
+#define ERREXIT(cinfo, code) \
+  ((cinfo)->err->msg_code = (code), \
+   (*(cinfo)->err->error_exit) (jdapimin_common(cinfo)))
+#undef ERREXIT1
+#define ERREXIT1(cinfo, code, p1) \
+  ((cinfo)->err->msg_code = (code), \
+   (cinfo)->err->msg_parm.i[0] = (p1), \
+   (*(cinfo)->err->error_exit) (jdapimin_common(cinfo)))
+#undef ERREXIT2
+#define ERREXIT2(cinfo, code, p1, p2) \
+  ((cinfo)->err->msg_code = (code), \
+   (cinfo)->err->msg_parm.i[0] = (p1), \
+   (cinfo)->err->msg_parm.i[1] = (p2), \
+   (*(cinfo)->err->error_exit) (jdapimin_common(cinfo)))
+#undef WARNMS1
+#define WARNMS1(cinfo, code, p1) \
+  ((cinfo)->err->msg_code = (code), \
+   (cinfo)->err->msg_parm.i[0] = (p1), \
+   (*(cinfo)->err->emit_message) (jdapimin_common(cinfo), -1))
+#undef TRACEMS3
+#define TRACEMS3(cinfo, lvl, code, p1, p2, p3) \
+  MAKESTMT(int *_mp = (cinfo)->err->msg_parm.i; \
+           _mp[0] = (p1);  _mp[1] = (p2);  _mp[2] = (p3); \
+           (cinfo)->err->msg_code = (code); \
+           (*(cinfo)->err->emit_message) (jdapimin_common(cinfo), (lvl)); )
+
+
 /*
  * Initialization of a JPEG decompression object.
  * The error manager must already be set up (in case memory manager fails).
@@ -39,6 +105,7 @@ GLOBAL(void)
 jpeg_CreateDecompress(j_decompress_ptr cinfo, int version, size_t structsize)
 {
   int i;
+  void *J_SINGLE master_mem;
 
   /* Guard against version mismatches between library and caller. */
   cinfo->mem = NULL;            /* so jpeg_destroy knows mem mgr not called */
@@ -56,7 +123,7 @@ jpeg_CreateDecompress(j_decompress_ptr cinfo, int version, size_t structsize)
    */
   {
     struct jpeg_error_mgr *err = cinfo->err;
-    void *client_data = cinfo->client_data; /* ignore Purify complaint here */
+    void *J_SINGLE client_data = cinfo->client_data; /* ignore Purify complaint here */
     memset(cinfo, 0, sizeof(struct jpeg_decompress_struct));
     cinfo->err = err;
     cinfo->client_data = client_data;
@@ -64,7 +131,9 @@ jpeg_CreateDecompress(j_decompress_ptr cinfo, int version, size_t structsize)
   cinfo->is_decompressor = TRUE;
 
   /* Initialize a memory manager instance for this object */
-  jinit_memory_mgr((j_common_ptr)cinfo);
+  jinit_memory_mgr(jdapimin_common(cinfo));
+  if (cinfo->mem == NULL)
+    J_SAFE_ABORT();
 
   /* Zero out pointers to permanent structures. */
   cinfo->progress = NULL;
@@ -95,10 +164,10 @@ jpeg_CreateDecompress(j_decompress_ptr cinfo, int version, size_t structsize)
   /* The master struct is used to store extension parameters, so we allocate it
    * here.
    */
-  cinfo->master = (struct jpeg_decomp_master *)
-    (*cinfo->mem->alloc_small) ((j_common_ptr)cinfo, JPOOL_PERMANENT,
-                                sizeof(my_decomp_master));
-  memset(cinfo->master, 0, sizeof(my_decomp_master));
+  master_mem = (*cinfo->mem->alloc_small)
+    (jdapimin_common(cinfo), JPOOL_PERMANENT, sizeof(my_decomp_master));
+  jdapimin_zero_master(master_mem);
+  cinfo->master = jdapimin_master_from_void(master_mem);
 #ifdef WITH_SIMD
   cinfo->master->simd_support = JSIMD_UNDEFINED;
 #ifndef WITH_SIMDE
@@ -115,7 +184,7 @@ jpeg_CreateDecompress(j_decompress_ptr cinfo, int version, size_t structsize)
 GLOBAL(void)
 jpeg_destroy_decompress(j_decompress_ptr cinfo)
 {
-  jpeg_destroy((j_common_ptr)cinfo); /* use common routine */
+  jpeg_destroy(jdapimin_common(cinfo)); /* use common routine */
 }
 
 
@@ -127,7 +196,7 @@ jpeg_destroy_decompress(j_decompress_ptr cinfo)
 GLOBAL(void)
 jpeg_abort_decompress(j_decompress_ptr cinfo)
 {
-  jpeg_abort((j_common_ptr)cinfo); /* use common routine */
+  jpeg_abort(jdapimin_common(cinfo)); /* use common routine */
 }
 
 
@@ -148,6 +217,18 @@ default_decompress_parms(j_decompress_ptr cinfo)
     break;
 
   case 3:
+    {
+    jpeg_component_info *J_NULLABLE comp_info_single = cinfo->comp_info;
+#ifdef __SAFE_C__
+    jpeg_component_info * __bidi_indexable comp_info;
+#else
+    jpeg_component_info *comp_info;
+#endif
+    if (comp_info_single == NULL)
+      J_SAFE_ABORT();
+    J_UNSAFE_BEGIN
+    comp_info = J_FORGE_BIDI(jpeg_component_info *, comp_info_single, 3);
+    J_UNSAFE_END;
     if (cinfo->saw_JFIF_marker) {
       cinfo->jpeg_color_space = JCS_YCbCr; /* JFIF implies YCbCr */
     } else if (cinfo->saw_Adobe_marker) {
@@ -165,9 +246,9 @@ default_decompress_parms(j_decompress_ptr cinfo)
       }
     } else {
       /* Saw no special markers, try to guess from the component IDs */
-      int cid0 = cinfo->comp_info[0].component_id;
-      int cid1 = cinfo->comp_info[1].component_id;
-      int cid2 = cinfo->comp_info[2].component_id;
+      int cid0 = comp_info[0].component_id;
+      int cid1 = comp_info[1].component_id;
+      int cid2 = comp_info[2].component_id;
 
       if (cid0 == 1 && cid1 == 2 && cid2 == 3) {
 #ifdef D_LOSSLESS_SUPPORTED
@@ -190,6 +271,7 @@ default_decompress_parms(j_decompress_ptr cinfo)
     }
     /* Always guess RGB is proper output colorspace. */
     cinfo->out_color_space = JCS_RGB;
+    }
     break;
 
   case 4:
@@ -294,7 +376,7 @@ jpeg_read_header(j_decompress_ptr cinfo, boolean require_image)
      * call jpeg_abort, but we can't change it now for compatibility reasons.
      * A side effect is to free any temporary memory (there shouldn't be any).
      */
-    jpeg_abort((j_common_ptr)cinfo); /* sets state = DSTATE_START */
+    jpeg_abort(jdapimin_common(cinfo)); /* sets state = DSTATE_START */
     retcode = JPEG_HEADER_TABLES_ONLY;
     break;
   case JPEG_SUSPENDED:
@@ -329,7 +411,7 @@ jpeg_consume_input(j_decompress_ptr cinfo)
     /* Start-of-datastream actions: reset appropriate modules */
     (*cinfo->inputctl->reset_input_controller) (cinfo);
     /* Initialize application's data source module */
-    (*cinfo->src->init_source) (cinfo);
+    (*jdapimin_source(cinfo)->init_source) (cinfo);
     cinfo->global_state = DSTATE_INHEADER;
     FALLTHROUGH                 /*FALLTHROUGH*/
   case DSTATE_INHEADER:
@@ -423,8 +505,8 @@ jpeg_finish_decompress(j_decompress_ptr cinfo)
       return FALSE;             /* Suspend, come back later */
   }
   /* Do final cleanup */
-  (*cinfo->src->term_source) (cinfo);
+  (*jdapimin_source(cinfo)->term_source) (cinfo);
   /* We can use jpeg_abort to release memory and reset global_state */
-  jpeg_abort((j_common_ptr)cinfo);
+  jpeg_abort(jdapimin_common(cinfo));
   return TRUE;
 }

@@ -27,6 +27,194 @@
 #include "jpegapicomp.h"
 #include <ctype.h>              /* to declare isdigit() */
 
+#ifdef __SAFE_C__
+#define TJ_VIEW(type)  type * __bidi_indexable
+#else
+#define TJ_VIEW(type)  type *
+#endif
+
+J_UNSAFE static INLINE j_common_ptr
+tj_common_decompress(j_decompress_ptr p)
+{
+  return (j_common_ptr)p;
+}
+
+J_UNSAFE static INLINE j_common_ptr
+tj_common_compress(j_compress_ptr p)
+{
+  return (j_common_ptr)p;
+}
+
+static INLINE struct jpeg_memory_mgr *
+tj_decompress_mem(j_decompress_ptr p)
+{
+  if (p->mem == NULL)
+    J_SAFE_ABORT();
+  return p->mem;
+}
+
+static INLINE struct jpeg_memory_mgr *
+tj_compress_mem(j_compress_ptr p)
+{
+  if (p->mem == NULL)
+    J_SAFE_ABORT();
+  return p->mem;
+}
+
+static INLINE jpeg_component_info *
+tj_dcomp_get(j_decompress_ptr p, int index)
+{
+  TJ_VIEW(jpeg_component_info) view;
+  if (p->comp_info == NULL || index < 0 || index >= p->num_components)
+    J_SAFE_ABORT();
+  J_UNSAFE_BEGIN
+  view = J_FORGE_BIDI(jpeg_component_info *, p->comp_info,
+                      (size_t)p->num_components);
+  J_UNSAFE_END;
+  return &view[index];
+}
+
+static INLINE jpeg_component_info *
+tj_ccomp_get(j_compress_ptr p, int index)
+{
+  TJ_VIEW(jpeg_component_info) view;
+  if (p->comp_info == NULL || index < 0 || index >= p->num_components)
+    J_SAFE_ABORT();
+  J_UNSAFE_BEGIN
+  view = J_FORGE_BIDI(jpeg_component_info *, p->comp_info,
+                      (size_t)p->num_components);
+  J_UNSAFE_END;
+  return &view[index];
+}
+
+static INLINE jvirt_barray_ptr
+tj_coef_array_get(jvirt_barray_ptr *arrays, int index, int count)
+{
+  TJ_VIEW(jvirt_barray_ptr) view;
+  if (arrays == NULL || index < 0 || index >= count)
+    J_SAFE_ABORT();
+  J_UNSAFE_BEGIN
+  view = J_FORGE_BIDI(jvirt_barray_ptr *, arrays, (size_t)count);
+  J_UNSAFE_END;
+  return view[index];
+}
+
+J_UNSAFE static INLINE jvirt_barray_ptr *J_NULLABLE
+tj_coef_arrays_from_void(void *J_NULLABLE p)
+{
+  return (jvirt_barray_ptr *)p;
+}
+
+static INLINE void
+tj_set_bytes(void *dst, int value, size_t count)
+{
+  TJ_VIEW(void) view;
+  J_UNSAFE_BEGIN
+  view = J_FORGE_BYTES(void *, dst, count);
+  J_UNSAFE_END;
+  memset(view, value, count);
+}
+
+/* Copy coefficient blocks through bounded row-array and row views. */
+static INLINE void
+tj_copy_block_rows(JBLOCKARRAY src, int src_row, JBLOCKARRAY dst, int dst_row,
+                   size_t src_x, size_t dst_x, size_t count,
+                   int src_rows, int dst_rows, int src_blocks, int dst_blocks)
+{
+  TJ_VIEW(JBLOCKROW) src_view;
+  TJ_VIEW(JBLOCKROW) dst_view;
+  TJ_VIEW(JBLOCK) src_blocks_view;
+  TJ_VIEW(JBLOCK) dst_blocks_view;
+  if (src == NULL || dst == NULL || src_row < 0 || dst_row < 0 ||
+      src_row >= src_rows || dst_row >= dst_rows ||
+      src_x + count > (size_t)src_blocks || dst_x + count > (size_t)dst_blocks)
+    J_SAFE_ABORT();
+  J_UNSAFE_BEGIN
+  src_view = J_FORGE_BIDI(JBLOCKROW *, src, (size_t)src_rows);
+  dst_view = J_FORGE_BIDI(JBLOCKROW *, dst, (size_t)dst_rows);
+  src_blocks_view = J_FORGE_BIDI(JBLOCK *, src_view[src_row],
+                                 (size_t)src_blocks);
+  dst_blocks_view = J_FORGE_BIDI(JBLOCK *, dst_view[dst_row],
+                                 (size_t)dst_blocks);
+  J_UNSAFE_END;
+  jcopy_block_row(src_blocks_view + src_x, dst_blocks_view + dst_x,
+                  (JDIMENSION)count);
+}
+
+static INLINE void
+tj_zero_block_rows(JBLOCKARRAY buffer, int row, size_t x, size_t count,
+                   int rows, int blocks)
+{
+  TJ_VIEW(JBLOCKROW) row_view;
+  TJ_VIEW(JBLOCK) block_view;
+  if (buffer == NULL || row < 0 || row >= rows || x + count > (size_t)blocks)
+    J_SAFE_ABORT();
+  J_UNSAFE_BEGIN
+  row_view = J_FORGE_BIDI(JBLOCKROW *, buffer, (size_t)rows);
+  block_view = J_FORGE_BIDI(JBLOCK *, row_view[row], (size_t)blocks);
+  J_UNSAFE_END;
+  tj_set_bytes(block_view + x, 0, count * sizeof(JBLOCK));
+}
+
+static INLINE JCOEF
+tj_coef_get(JBLOCKARRAY buffer, int row, int block, int coef,
+            int rows, int blocks)
+{
+  TJ_VIEW(JBLOCKROW) row_view;
+  TJ_VIEW(JBLOCK) block_view;
+  TJ_VIEW(JCOEF) coef_view;
+  if (buffer == NULL || row < 0 || row >= rows || block < 0 ||
+      block >= blocks || coef < 0 || coef >= DCTSIZE2)
+    J_SAFE_ABORT();
+  J_UNSAFE_BEGIN
+  row_view = J_FORGE_BIDI(JBLOCKROW *, buffer, (size_t)rows);
+  block_view = J_FORGE_BIDI(JBLOCK *, row_view[row], (size_t)blocks);
+  coef_view = J_FORGE_BIDI(JCOEF *, block_view[block], DCTSIZE2);
+  J_UNSAFE_END;
+  return coef_view[coef];
+}
+
+static INLINE void
+tj_coef_set(JBLOCKARRAY buffer, int row, int block, int coef, JCOEF value,
+            int rows, int blocks)
+{
+  TJ_VIEW(JBLOCKROW) row_view;
+  TJ_VIEW(JBLOCK) block_view;
+  TJ_VIEW(JCOEF) coef_view;
+  if (buffer == NULL || row < 0 || row >= rows || block < 0 ||
+      block >= blocks || coef < 0 || coef >= DCTSIZE2)
+    J_SAFE_ABORT();
+  J_UNSAFE_BEGIN
+  row_view = J_FORGE_BIDI(JBLOCKROW *, buffer, (size_t)rows);
+  block_view = J_FORGE_BIDI(JBLOCK *, row_view[row], (size_t)blocks);
+  coef_view = J_FORGE_BIDI(JCOEF *, block_view[block], DCTSIZE2);
+  J_UNSAFE_END;
+  coef_view[coef] = value;
+}
+
+#undef ERREXIT
+#define ERREXIT(cinfo, code) \
+  ((cinfo)->err->msg_code = (code), \
+   (*(cinfo)->err->error_exit) (tj_common_decompress(cinfo)))
+#undef ERREXIT1
+#define ERREXIT1(cinfo, code, p1) \
+  ((cinfo)->err->msg_code = (code), \
+   (cinfo)->err->msg_parm.i[0] = (p1), \
+   (*(cinfo)->err->error_exit) (tj_common_decompress(cinfo)))
+#undef ERREXIT6
+#define ERREXIT6(cinfo, code, p1, p2, p3, p4, p5, p6) \
+  ((cinfo)->err->msg_code = (code), \
+   (cinfo)->err->msg_parm.i[0] = (p1), \
+   (cinfo)->err->msg_parm.i[1] = (p2), \
+   (cinfo)->err->msg_parm.i[2] = (p3), \
+   (cinfo)->err->msg_parm.i[3] = (p4), \
+   (cinfo)->err->msg_parm.i[4] = (p5), \
+   (cinfo)->err->msg_parm.i[5] = (p6), \
+   (*(cinfo)->err->error_exit) (tj_common_decompress(cinfo)))
+#define ERREXIT_COMPRESS(cinfo, code) \
+  ((cinfo)->err->msg_code = (code), \
+   (*(cinfo)->err->error_exit) (tj_common_compress(cinfo)))
+
 
 #if JPEG_LIB_VERSION >= 70
 #define dstinfo_min_DCT_h_scaled_size  dstinfo->min_DCT_h_scaled_size
@@ -97,24 +285,27 @@ dequant_comp(j_decompress_ptr cinfo, jpeg_component_info *compptr,
   int offset_y, k;
   JQUANT_TBL *qtblptr;
   JBLOCKARRAY buffer;
-  JBLOCKROW block;
-  JCOEFPTR ptr;
 
   qtblptr = compptr->quant_table;
+  if (qtblptr == NULL)
+    J_SAFE_ABORT();
   for (blk_y = 0; blk_y < compptr->height_in_blocks;
        blk_y += compptr->v_samp_factor) {
-    buffer = (*cinfo->mem->access_virt_barray)
-      ((j_common_ptr)cinfo, coef_array, blk_y,
+    buffer = (*tj_decompress_mem(cinfo)->access_virt_barray)
+      (tj_common_decompress(cinfo), coef_array, blk_y,
        (JDIMENSION)compptr->v_samp_factor, TRUE);
     for (offset_y = 0; offset_y < compptr->v_samp_factor; offset_y++) {
-      block = buffer[offset_y];
       for (blk_x = 0; blk_x < compptr->width_in_blocks; blk_x++) {
-        ptr = block[blk_x];
         for (k = 0; k < DCTSIZE2; k++)
           if (qtblptr->quantval[k] != qtblptr1->quantval[k]) {
-            ptr[k] *= qtblptr->quantval[k];
+            JCOEF value = tj_coef_get(buffer, offset_y, (int)blk_x, k,
+                                      compptr->v_samp_factor,
+                                      compptr->width_in_blocks);
+            value *= qtblptr->quantval[k];
             if (qtblptr1->quantval[k] != 0)
-              ptr[k] /= qtblptr1->quantval[k];
+              value /= qtblptr1->quantval[k];
+            tj_coef_set(buffer, offset_y, (int)blk_x, k, value,
+                        compptr->v_samp_factor, compptr->width_in_blocks);
           }
       }
     }
@@ -130,25 +321,25 @@ requant_comp(j_decompress_ptr cinfo, jpeg_component_info *compptr,
   int offset_y, k;
   JQUANT_TBL *qtblptr;
   JBLOCKARRAY buffer;
-  JBLOCKROW block;
-  JCOEFPTR ptr;
   JCOEF temp, qval;
 
   qtblptr = compptr->quant_table;
+  if (qtblptr == NULL)
+    J_SAFE_ABORT();
   for (blk_y = 0; blk_y < compptr->height_in_blocks;
        blk_y += compptr->v_samp_factor) {
-    buffer = (*cinfo->mem->access_virt_barray)
-      ((j_common_ptr)cinfo, coef_array, blk_y,
+    buffer = (*tj_decompress_mem(cinfo)->access_virt_barray)
+      (tj_common_decompress(cinfo), coef_array, blk_y,
        (JDIMENSION)compptr->v_samp_factor, TRUE);
     for (offset_y = 0; offset_y < compptr->v_samp_factor; offset_y++) {
-      block = buffer[offset_y];
       for (blk_x = 0; blk_x < compptr->width_in_blocks; blk_x++) {
-        ptr = block[blk_x];
         for (k = 0; k < DCTSIZE2; k++) {
           temp = qtblptr->quantval[k];
           qval = qtblptr1->quantval[k];
           if (temp != qval && qval != 0) {
-            temp *= ptr[k];
+            temp *= tj_coef_get(buffer, offset_y, (int)blk_x, k,
+                                compptr->v_samp_factor,
+                                compptr->width_in_blocks);
             /* The following quantization code is copied from jcdctmgr.c */
 #ifdef FAST_DIVIDE
 #define DIVIDE_BY(a, b)  a /= b
@@ -164,7 +355,8 @@ requant_comp(j_decompress_ptr cinfo, jpeg_component_info *compptr,
               temp += qval >> 1; /* for rounding */
               DIVIDE_BY(temp, qval);
             }
-            ptr[k] = temp;
+            tj_coef_set(buffer, offset_y, (int)blk_x, k, temp,
+                        compptr->v_samp_factor, compptr->width_in_blocks);
           }
         }
       }
@@ -205,27 +397,35 @@ adjust_quant(j_decompress_ptr srcinfo, jvirt_barray_ptr *src_coef_arrays,
 
   for (ci = 0; ci < dstinfo->num_components && ci < dropinfo->num_components;
        ci++) {
-    compptr1 = srcinfo->comp_info + ci;
-    compptr2 = dropinfo->comp_info + ci;
+    compptr1 = tj_dcomp_get(srcinfo, ci);
+    compptr2 = tj_dcomp_get(dropinfo, ci);
     qtblptr1 = compptr1->quant_table;
     if (qtblptr1 == NULL)
-      ERREXIT1(srcinfo, JERR_NO_QUANT_TABLE, compptr1->quant_tbl_no);
+      {
+        ERREXIT1(srcinfo, JERR_NO_QUANT_TABLE, compptr1->quant_tbl_no);
+        return;
+      }
     qtblptr2 = compptr2->quant_table;
     if (qtblptr2 == NULL)
-      ERREXIT1(dropinfo, JERR_NO_QUANT_TABLE, compptr2->quant_tbl_no);
+      {
+        ERREXIT1(dropinfo, JERR_NO_QUANT_TABLE, compptr2->quant_tbl_no);
+        return;
+      }
     for (k = 0; k < DCTSIZE2; k++) {
       if (qtblptr1->quantval[k] != qtblptr2->quantval[k]) {
         if (trim)
-          requant_comp(dropinfo, compptr2, drop_coef_arrays[ci], qtblptr1);
+          requant_comp(dropinfo, compptr2, tj_coef_array_get(drop_coef_arrays, ci, dropinfo->num_components), qtblptr1);
         else {
           qtblptr3 = dstinfo->quant_tbl_ptrs[compptr1->quant_tbl_no];
+          if (qtblptr3 == NULL)
+            J_SAFE_ABORT();
           for (k = 0; k < DCTSIZE2; k++)
             if (qtblptr1->quantval[k] != qtblptr2->quantval[k])
               qtblptr3->quantval[k] =
                 largest_common_denominator(qtblptr1->quantval[k],
                                            qtblptr2->quantval[k]);
-          dequant_comp(srcinfo, compptr1, src_coef_arrays[ci], qtblptr3);
-          dequant_comp(dropinfo, compptr2, drop_coef_arrays[ci], qtblptr3);
+          dequant_comp(srcinfo, compptr1, tj_coef_array_get(src_coef_arrays, ci, srcinfo->num_components), qtblptr3);
+          dequant_comp(dropinfo, compptr2, tj_coef_array_get(drop_coef_arrays, ci, dropinfo->num_components), qtblptr3);
         }
         break;
       }
@@ -254,30 +454,34 @@ do_drop(j_decompress_ptr srcinfo, j_compress_ptr dstinfo,
   jpeg_component_info *compptr;
 
   for (ci = 0; ci < dstinfo->num_components; ci++) {
-    compptr = dstinfo->comp_info + ci;
+    compptr = tj_ccomp_get(dstinfo, ci);
     comp_width = drop_width * compptr->h_samp_factor;
     comp_height = drop_height * compptr->v_samp_factor;
     x_drop_blocks = x_crop_offset * compptr->h_samp_factor;
     y_drop_blocks = y_crop_offset * compptr->v_samp_factor;
     for (blk_y = 0; blk_y < comp_height; blk_y += compptr->v_samp_factor) {
-      dst_buffer = (*srcinfo->mem->access_virt_barray)
-        ((j_common_ptr)srcinfo, src_coef_arrays[ci], blk_y + y_drop_blocks,
+      dst_buffer = (*tj_decompress_mem(srcinfo)->access_virt_barray)
+        (tj_common_decompress(srcinfo), tj_coef_array_get(src_coef_arrays, ci, srcinfo->num_components), blk_y + y_drop_blocks,
          (JDIMENSION)compptr->v_samp_factor, TRUE);
       if (ci < dropinfo->num_components) {
         for (offset_y = 0; offset_y < compptr->v_samp_factor &&
-             blk_y + offset_y < dropinfo->comp_info[ci].height_in_blocks;
+             blk_y + offset_y < tj_dcomp_get(dropinfo, ci)->height_in_blocks;
              offset_y++) {
-          src_buffer = (*dropinfo->mem->access_virt_barray)
-            ((j_common_ptr)dropinfo, drop_coef_arrays[ci], blk_y + offset_y,
+          src_buffer = (*tj_decompress_mem(dropinfo)->access_virt_barray)
+            (tj_common_decompress(dropinfo), tj_coef_array_get(drop_coef_arrays, ci, dropinfo->num_components), blk_y + offset_y,
              (JDIMENSION)1, FALSE);
-          jcopy_block_row(src_buffer[0], dst_buffer[offset_y] + x_drop_blocks,
-                          MIN(comp_width,
-                              dropinfo->comp_info[ci].width_in_blocks));
+          tj_copy_block_rows(src_buffer, 0, dst_buffer, offset_y, 0,
+                             x_drop_blocks,
+                             MIN(comp_width,
+                                 tj_dcomp_get(dropinfo, ci)->width_in_blocks),
+                             1, compptr->v_samp_factor,
+                             tj_dcomp_get(dropinfo, ci)->width_in_blocks,
+                             compptr->width_in_blocks);
         }
       } else {
         for (offset_y = 0; offset_y < compptr->v_samp_factor; offset_y++) {
-          memset(dst_buffer[offset_y] + x_drop_blocks, 0,
-                 comp_width * sizeof(JBLOCK));
+          tj_zero_block_rows(dst_buffer, offset_y, x_drop_blocks, comp_width,
+                             compptr->v_samp_factor, compptr->width_in_blocks);
         }
       }
     }
@@ -301,20 +505,22 @@ do_crop(j_decompress_ptr srcinfo, j_compress_ptr dstinfo,
    * image size) starting at the given X and Y offsets in the source.
    */
   for (ci = 0; ci < dstinfo->num_components; ci++) {
-    compptr = dstinfo->comp_info + ci;
+    compptr = tj_ccomp_get(dstinfo, ci);
     x_crop_blocks = x_crop_offset * compptr->h_samp_factor;
     y_crop_blocks = y_crop_offset * compptr->v_samp_factor;
     for (dst_blk_y = 0; dst_blk_y < compptr->height_in_blocks;
          dst_blk_y += compptr->v_samp_factor) {
-      dst_buffer = (*srcinfo->mem->access_virt_barray)
-        ((j_common_ptr)srcinfo, dst_coef_arrays[ci], dst_blk_y,
+      dst_buffer = (*tj_decompress_mem(srcinfo)->access_virt_barray)
+        (tj_common_decompress(srcinfo), tj_coef_array_get(dst_coef_arrays, ci, dstinfo->num_components), dst_blk_y,
          (JDIMENSION)compptr->v_samp_factor, TRUE);
-      src_buffer = (*srcinfo->mem->access_virt_barray)
-        ((j_common_ptr)srcinfo, src_coef_arrays[ci], dst_blk_y + y_crop_blocks,
+      src_buffer = (*tj_decompress_mem(srcinfo)->access_virt_barray)
+        (tj_common_decompress(srcinfo), tj_coef_array_get(src_coef_arrays, ci, srcinfo->num_components), dst_blk_y + y_crop_blocks,
          (JDIMENSION)compptr->v_samp_factor, FALSE);
       for (offset_y = 0; offset_y < compptr->v_samp_factor; offset_y++) {
-        jcopy_block_row(src_buffer[offset_y] + x_crop_blocks,
-                        dst_buffer[offset_y], compptr->width_in_blocks);
+        tj_copy_block_rows(src_buffer, offset_y, dst_buffer, offset_y,
+                           x_crop_blocks, 0, compptr->width_in_blocks,
+                           compptr->v_samp_factor, compptr->v_samp_factor,
+                           compptr->width_in_blocks, compptr->width_in_blocks);
       }
     }
   }
@@ -360,50 +566,61 @@ do_crop_ext_zero(j_decompress_ptr srcinfo, j_compress_ptr dstinfo,
   }
 
   for (ci = 0; ci < dstinfo->num_components; ci++) {
-    compptr = dstinfo->comp_info + ci;
+    compptr = tj_ccomp_get(dstinfo, ci);
     comp_width = MCU_cols * compptr->h_samp_factor;
     comp_height = MCU_rows * compptr->v_samp_factor;
     x_crop_blocks = info->x_crop_offset * compptr->h_samp_factor;
     y_crop_blocks = info->y_crop_offset * compptr->v_samp_factor;
     for (dst_blk_y = 0; dst_blk_y < compptr->height_in_blocks;
          dst_blk_y += compptr->v_samp_factor) {
-      dst_buffer = (*srcinfo->mem->access_virt_barray)
-        ((j_common_ptr)srcinfo, dst_coef_arrays[ci], dst_blk_y,
+      dst_buffer = (*tj_decompress_mem(srcinfo)->access_virt_barray)
+        (tj_common_decompress(srcinfo), tj_coef_array_get(dst_coef_arrays, ci, dstinfo->num_components), dst_blk_y,
          (JDIMENSION)compptr->v_samp_factor, TRUE);
       if (dstinfo->_jpeg_height > srcinfo->output_height) {
         if (dst_blk_y < y_crop_blocks ||
             dst_blk_y >= y_crop_blocks + comp_height) {
-          for (offset_y = 0; offset_y < compptr->v_samp_factor; offset_y++) {
-            memset(dst_buffer[offset_y], 0,
-                   compptr->width_in_blocks * sizeof(JBLOCK));
-          }
+          for (offset_y = 0; offset_y < compptr->v_samp_factor; offset_y++)
+            tj_zero_block_rows(dst_buffer, offset_y, 0,
+                               compptr->width_in_blocks,
+                               compptr->v_samp_factor,
+                               compptr->width_in_blocks);
           continue;
         }
-        src_buffer = (*srcinfo->mem->access_virt_barray)
-          ((j_common_ptr)srcinfo, src_coef_arrays[ci],
+        src_buffer = (*tj_decompress_mem(srcinfo)->access_virt_barray)
+          (tj_common_decompress(srcinfo), tj_coef_array_get(src_coef_arrays, ci, srcinfo->num_components),
            dst_blk_y - y_crop_blocks, (JDIMENSION)compptr->v_samp_factor,
            FALSE);
       } else {
-        src_buffer = (*srcinfo->mem->access_virt_barray)
-          ((j_common_ptr)srcinfo, src_coef_arrays[ci],
+        src_buffer = (*tj_decompress_mem(srcinfo)->access_virt_barray)
+          (tj_common_decompress(srcinfo), tj_coef_array_get(src_coef_arrays, ci, srcinfo->num_components),
            dst_blk_y + y_crop_blocks, (JDIMENSION)compptr->v_samp_factor,
            FALSE);
       }
       for (offset_y = 0; offset_y < compptr->v_samp_factor; offset_y++) {
         if (dstinfo->_jpeg_width > srcinfo->output_width) {
-          if (x_crop_blocks > 0) {
-            memset(dst_buffer[offset_y], 0, x_crop_blocks * sizeof(JBLOCK));
-          }
-          jcopy_block_row(src_buffer[offset_y],
-                          dst_buffer[offset_y] + x_crop_blocks, comp_width);
+          if (x_crop_blocks > 0)
+            tj_zero_block_rows(dst_buffer, offset_y, 0, x_crop_blocks,
+                               compptr->v_samp_factor,
+                               compptr->width_in_blocks);
+          tj_copy_block_rows(src_buffer, offset_y, dst_buffer, offset_y, 0,
+                             x_crop_blocks, comp_width,
+                             compptr->v_samp_factor, compptr->v_samp_factor,
+                             compptr->width_in_blocks,
+                             compptr->width_in_blocks);
           if (compptr->width_in_blocks > x_crop_blocks + comp_width) {
-            memset(dst_buffer[offset_y] + x_crop_blocks + comp_width, 0,
-                   (compptr->width_in_blocks - x_crop_blocks - comp_width) *
-                   sizeof(JBLOCK));
+            tj_zero_block_rows(dst_buffer, offset_y,
+                               x_crop_blocks + comp_width,
+                               compptr->width_in_blocks - x_crop_blocks -
+                               comp_width,
+                               compptr->v_samp_factor,
+                               compptr->width_in_blocks);
           }
         } else {
-          jcopy_block_row(src_buffer[offset_y] + x_crop_blocks,
-                          dst_buffer[offset_y], compptr->width_in_blocks);
+          tj_copy_block_rows(src_buffer, offset_y, dst_buffer, offset_y,
+                             x_crop_blocks, 0, compptr->width_in_blocks,
+                             compptr->v_samp_factor, compptr->v_samp_factor,
+                             compptr->width_in_blocks,
+                             compptr->width_in_blocks);
         }
       }
     }
@@ -451,7 +668,7 @@ do_crop_ext_flat(j_decompress_ptr srcinfo, j_compress_ptr dstinfo,
   }
 
   for (ci = 0; ci < dstinfo->num_components; ci++) {
-    compptr = dstinfo->comp_info + ci;
+    compptr = tj_ccomp_get(dstinfo, ci);
     comp_width = MCU_cols * compptr->h_samp_factor;
     /* Prevent buffer overrun */
     if (comp_width == 0)
@@ -461,46 +678,59 @@ do_crop_ext_flat(j_decompress_ptr srcinfo, j_compress_ptr dstinfo,
     y_crop_blocks = info->y_crop_offset * compptr->v_samp_factor;
     for (dst_blk_y = 0; dst_blk_y < compptr->height_in_blocks;
          dst_blk_y += compptr->v_samp_factor) {
-      dst_buffer = (*srcinfo->mem->access_virt_barray)
-        ((j_common_ptr)srcinfo, dst_coef_arrays[ci], dst_blk_y,
+      dst_buffer = (*tj_decompress_mem(srcinfo)->access_virt_barray)
+        (tj_common_decompress(srcinfo), tj_coef_array_get(dst_coef_arrays, ci, dstinfo->num_components), dst_blk_y,
          (JDIMENSION)compptr->v_samp_factor, TRUE);
       if (dstinfo->_jpeg_height > srcinfo->output_height) {
         if (dst_blk_y < y_crop_blocks ||
             dst_blk_y >= y_crop_blocks + comp_height) {
-          for (offset_y = 0; offset_y < compptr->v_samp_factor; offset_y++) {
-            memset(dst_buffer[offset_y], 0,
-                   compptr->width_in_blocks * sizeof(JBLOCK));
-          }
+          for (offset_y = 0; offset_y < compptr->v_samp_factor; offset_y++)
+            tj_zero_block_rows(dst_buffer, offset_y, 0,
+                               compptr->width_in_blocks,
+                               compptr->v_samp_factor,
+                               compptr->width_in_blocks);
           continue;
         }
-        src_buffer = (*srcinfo->mem->access_virt_barray)
-          ((j_common_ptr)srcinfo, src_coef_arrays[ci],
+        src_buffer = (*tj_decompress_mem(srcinfo)->access_virt_barray)
+          (tj_common_decompress(srcinfo), tj_coef_array_get(src_coef_arrays, ci, srcinfo->num_components),
            dst_blk_y - y_crop_blocks, (JDIMENSION)compptr->v_samp_factor,
            FALSE);
       } else {
-        src_buffer = (*srcinfo->mem->access_virt_barray)
-          ((j_common_ptr)srcinfo, src_coef_arrays[ci],
+        src_buffer = (*tj_decompress_mem(srcinfo)->access_virt_barray)
+          (tj_common_decompress(srcinfo), tj_coef_array_get(src_coef_arrays, ci, srcinfo->num_components),
            dst_blk_y + y_crop_blocks, (JDIMENSION)compptr->v_samp_factor,
           FALSE);
       }
       for (offset_y = 0; offset_y < compptr->v_samp_factor; offset_y++) {
         if (x_crop_blocks > 0) {
-          memset(dst_buffer[offset_y], 0, x_crop_blocks * sizeof(JBLOCK));
-          dc = src_buffer[offset_y][0][0];
+          tj_zero_block_rows(dst_buffer, offset_y, 0, x_crop_blocks,
+                             compptr->v_samp_factor,
+                             compptr->width_in_blocks);
+          dc = tj_coef_get(src_buffer, offset_y, 0, 0,
+                           compptr->v_samp_factor, compptr->width_in_blocks);
           for (dst_blk_x = 0; dst_blk_x < x_crop_blocks; dst_blk_x++) {
-            dst_buffer[offset_y][dst_blk_x][0] = dc;
+            tj_coef_set(dst_buffer, offset_y, (int)dst_blk_x, 0, dc,
+                        compptr->v_samp_factor, compptr->width_in_blocks);
           }
         }
-        jcopy_block_row(src_buffer[offset_y],
-                        dst_buffer[offset_y] + x_crop_blocks, comp_width);
+        tj_copy_block_rows(src_buffer, offset_y, dst_buffer, offset_y, 0,
+                           x_crop_blocks, comp_width,
+                           compptr->v_samp_factor, compptr->v_samp_factor,
+                           compptr->width_in_blocks,
+                           compptr->width_in_blocks);
         if (compptr->width_in_blocks > x_crop_blocks + comp_width) {
-          memset(dst_buffer[offset_y] + x_crop_blocks + comp_width, 0,
-                 (compptr->width_in_blocks - x_crop_blocks - comp_width) *
-                 sizeof(JBLOCK));
-          dc = src_buffer[offset_y][comp_width - 1][0];
+          tj_zero_block_rows(dst_buffer, offset_y,
+                             x_crop_blocks + comp_width,
+                             compptr->width_in_blocks - x_crop_blocks -
+                             comp_width,
+                             compptr->v_samp_factor,
+                             compptr->width_in_blocks);
+          dc = tj_coef_get(src_buffer, offset_y, (int)comp_width - 1, 0,
+                           compptr->v_samp_factor, compptr->width_in_blocks);
           for (dst_blk_x = x_crop_blocks + comp_width;
                dst_blk_x < compptr->width_in_blocks; dst_blk_x++) {
-            dst_buffer[offset_y][dst_blk_x][0] = dc;
+            tj_coef_set(dst_buffer, offset_y, (int)dst_blk_x, 0, dc,
+                        compptr->v_samp_factor, compptr->width_in_blocks);
           }
         }
       }
@@ -525,8 +755,6 @@ do_crop_ext_reflect(j_decompress_ptr srcinfo, j_compress_ptr dstinfo,
   JDIMENSION dst_blk_x, dst_blk_y, x_crop_blocks, y_crop_blocks;
   int ci, k, offset_y;
   JBLOCKARRAY src_buffer, dst_buffer;
-  JBLOCKROW src_row_ptr, dst_row_ptr;
-  JCOEFPTR src_ptr, dst_ptr;
   jpeg_component_info *compptr;
 
   MCU_cols = srcinfo->output_width /
@@ -551,7 +779,7 @@ do_crop_ext_reflect(j_decompress_ptr srcinfo, j_compress_ptr dstinfo,
   }
 
   for (ci = 0; ci < dstinfo->num_components; ci++) {
-    compptr = dstinfo->comp_info + ci;
+    compptr = tj_ccomp_get(dstinfo, ci);
     comp_width = MCU_cols * compptr->h_samp_factor;
     /* Prevent infinite loop */
     if (comp_width == 0)
@@ -561,65 +789,81 @@ do_crop_ext_reflect(j_decompress_ptr srcinfo, j_compress_ptr dstinfo,
     y_crop_blocks = info->y_crop_offset * compptr->v_samp_factor;
     for (dst_blk_y = 0; dst_blk_y < compptr->height_in_blocks;
          dst_blk_y += compptr->v_samp_factor) {
-      dst_buffer = (*srcinfo->mem->access_virt_barray)
-        ((j_common_ptr)srcinfo, dst_coef_arrays[ci], dst_blk_y,
+      dst_buffer = (*tj_decompress_mem(srcinfo)->access_virt_barray)
+        (tj_common_decompress(srcinfo), tj_coef_array_get(dst_coef_arrays, ci, dstinfo->num_components), dst_blk_y,
          (JDIMENSION)compptr->v_samp_factor, TRUE);
       if (dstinfo->_jpeg_height > srcinfo->output_height) {
         if (dst_blk_y < y_crop_blocks ||
             dst_blk_y >= y_crop_blocks + comp_height) {
-          for (offset_y = 0; offset_y < compptr->v_samp_factor; offset_y++) {
-            memset(dst_buffer[offset_y], 0,
-                   compptr->width_in_blocks * sizeof(JBLOCK));
-          }
+          for (offset_y = 0; offset_y < compptr->v_samp_factor; offset_y++)
+            tj_zero_block_rows(dst_buffer, offset_y, 0,
+                               compptr->width_in_blocks,
+                               compptr->v_samp_factor,
+                               compptr->width_in_blocks);
           continue;
         }
-        src_buffer = (*srcinfo->mem->access_virt_barray)
-          ((j_common_ptr)srcinfo, src_coef_arrays[ci],
+        src_buffer = (*tj_decompress_mem(srcinfo)->access_virt_barray)
+          (tj_common_decompress(srcinfo), tj_coef_array_get(src_coef_arrays, ci, srcinfo->num_components),
            dst_blk_y - y_crop_blocks, (JDIMENSION)compptr->v_samp_factor,
            FALSE);
       } else {
-        src_buffer = (*srcinfo->mem->access_virt_barray)
-          ((j_common_ptr)srcinfo, src_coef_arrays[ci],
+        src_buffer = (*tj_decompress_mem(srcinfo)->access_virt_barray)
+          (tj_common_decompress(srcinfo), tj_coef_array_get(src_coef_arrays, ci, srcinfo->num_components),
            dst_blk_y + y_crop_blocks, (JDIMENSION)compptr->v_samp_factor,
            FALSE);
       }
       for (offset_y = 0; offset_y < compptr->v_samp_factor; offset_y++) {
         /* Copy source region */
-        jcopy_block_row(src_buffer[offset_y],
-                        dst_buffer[offset_y] + x_crop_blocks, comp_width);
+        tj_copy_block_rows(src_buffer, offset_y, dst_buffer, offset_y, 0,
+                           x_crop_blocks, comp_width,
+                           compptr->v_samp_factor, compptr->v_samp_factor,
+                           compptr->width_in_blocks,
+                           compptr->width_in_blocks);
         if (x_crop_blocks > 0) {
           /* Reflect to left */
-          dst_row_ptr = dst_buffer[offset_y] + x_crop_blocks;
           for (dst_blk_x = x_crop_blocks; dst_blk_x > 0;) {
-            src_row_ptr = dst_row_ptr;      /* (re)set axis of reflection */
             for (src_blk_x = comp_width; src_blk_x > 0 && dst_blk_x > 0;
                  src_blk_x--, dst_blk_x--) {
-              dst_ptr = *(--dst_row_ptr);   /* destination goes left */
-              src_ptr = *src_row_ptr++;     /* source goes right */
+              size_t dst_index = (size_t)dst_blk_x - 1;
+              size_t src_index = (size_t)x_crop_blocks + comp_width - src_blk_x;
               /* This unrolled loop doesn't need to know which row it's on. */
               for (k = 0; k < DCTSIZE2; k += 2) {
-                *dst_ptr++ = *src_ptr++;    /* copy even column */
-                *dst_ptr++ = -(*src_ptr++); /* copy odd column with sign
-                                               change */
+                JCOEF even = tj_coef_get(dst_buffer, offset_y, (int)src_index,
+                                         k, compptr->v_samp_factor,
+                                         compptr->width_in_blocks);
+                JCOEF odd = tj_coef_get(dst_buffer, offset_y, (int)src_index,
+                                        k + 1, compptr->v_samp_factor,
+                                        compptr->width_in_blocks);
+                tj_coef_set(dst_buffer, offset_y, (int)dst_index, k, even,
+                            compptr->v_samp_factor, compptr->width_in_blocks);
+                tj_coef_set(dst_buffer, offset_y, (int)dst_index, k + 1, -odd,
+                            compptr->v_samp_factor, compptr->width_in_blocks);
               }
             }
           }
         }
         if (compptr->width_in_blocks > x_crop_blocks + comp_width) {
           /* Reflect to right */
-          dst_row_ptr = dst_buffer[offset_y] + x_crop_blocks + comp_width;
           for (dst_blk_x = compptr->width_in_blocks - x_crop_blocks - comp_width;
                dst_blk_x > 0;) {
-            src_row_ptr = dst_row_ptr;      /* (re)set axis of reflection */
             for (src_blk_x = comp_width; src_blk_x > 0 && dst_blk_x > 0;
                  src_blk_x--, dst_blk_x--) {
-              dst_ptr = *dst_row_ptr++;     /* destination goes right */
-              src_ptr = *(--src_row_ptr);   /* source goes left */
+              size_t dst_index = (size_t)x_crop_blocks + comp_width +
+                (compptr->width_in_blocks - x_crop_blocks - comp_width -
+                 dst_blk_x);
+              size_t src_index = (size_t)x_crop_blocks + src_blk_x - 1;
               /* This unrolled loop doesn't need to know which row it's on. */
               for (k = 0; k < DCTSIZE2; k += 2) {
-                *dst_ptr++ = *src_ptr++;    /* copy even column */
-                *dst_ptr++ = -(*src_ptr++); /* copy odd column with sign
-                                               change */
+                JCOEF even = tj_coef_get(dst_buffer, offset_y, (int)src_index,
+                                         k, compptr->v_samp_factor,
+                                         compptr->width_in_blocks);
+                JCOEF odd = tj_coef_get(dst_buffer, offset_y, (int)src_index,
+                                        k + 1, compptr->v_samp_factor,
+                                        compptr->width_in_blocks);
+                tj_coef_set(dst_buffer, offset_y, (int)dst_index, k, even,
+                            compptr->v_samp_factor, compptr->width_in_blocks);
+                tj_coef_set(dst_buffer, offset_y, (int)dst_index, k + 1, -odd,
+                            compptr->v_samp_factor, compptr->width_in_blocks);
               }
             }
           }
@@ -646,19 +890,19 @@ do_wipe(j_decompress_ptr srcinfo, j_compress_ptr dstinfo,
   jpeg_component_info *compptr;
 
   for (ci = 0; ci < dstinfo->num_components; ci++) {
-    compptr = dstinfo->comp_info + ci;
+    compptr = tj_ccomp_get(dstinfo, ci);
     x_wipe_blocks = x_crop_offset * compptr->h_samp_factor;
     wipe_width = drop_width * compptr->h_samp_factor;
     y_wipe_blocks = y_crop_offset * compptr->v_samp_factor;
     wipe_bottom = drop_height * compptr->v_samp_factor + y_wipe_blocks;
     for (; y_wipe_blocks < wipe_bottom;
          y_wipe_blocks += compptr->v_samp_factor) {
-      buffer = (*srcinfo->mem->access_virt_barray)
-        ((j_common_ptr)srcinfo, src_coef_arrays[ci], y_wipe_blocks,
+      buffer = (*tj_decompress_mem(srcinfo)->access_virt_barray)
+        (tj_common_decompress(srcinfo), tj_coef_array_get(src_coef_arrays, ci, srcinfo->num_components), y_wipe_blocks,
          (JDIMENSION)compptr->v_samp_factor, TRUE);
       for (offset_y = 0; offset_y < compptr->v_samp_factor; offset_y++) {
-        memset(buffer[offset_y] + x_wipe_blocks, 0,
-               wipe_width * sizeof(JBLOCK));
+        tj_zero_block_rows(buffer, offset_y, x_wipe_blocks, wipe_width,
+                           compptr->v_samp_factor, compptr->width_in_blocks);
       }
     }
   }
@@ -681,7 +925,7 @@ do_flatten(j_decompress_ptr srcinfo, j_compress_ptr dstinfo,
   jpeg_component_info *compptr;
 
   for (ci = 0; ci < dstinfo->num_components; ci++) {
-    compptr = dstinfo->comp_info + ci;
+    compptr = tj_ccomp_get(dstinfo, ci);
     x_wipe_blocks = x_crop_offset * compptr->h_samp_factor;
     wipe_width = drop_width * compptr->h_samp_factor;
     wipe_right = wipe_width + x_wipe_blocks;
@@ -689,25 +933,33 @@ do_flatten(j_decompress_ptr srcinfo, j_compress_ptr dstinfo,
     wipe_bottom = drop_height * compptr->v_samp_factor + y_wipe_blocks;
     for (; y_wipe_blocks < wipe_bottom;
          y_wipe_blocks += compptr->v_samp_factor) {
-      buffer = (*srcinfo->mem->access_virt_barray)
-        ((j_common_ptr)srcinfo, src_coef_arrays[ci], y_wipe_blocks,
+      buffer = (*tj_decompress_mem(srcinfo)->access_virt_barray)
+        (tj_common_decompress(srcinfo), tj_coef_array_get(src_coef_arrays, ci, srcinfo->num_components), y_wipe_blocks,
          (JDIMENSION)compptr->v_samp_factor, TRUE);
       for (offset_y = 0; offset_y < compptr->v_samp_factor; offset_y++) {
-        memset(buffer[offset_y] + x_wipe_blocks, 0,
-               wipe_width * sizeof(JBLOCK));
+        tj_zero_block_rows(buffer, offset_y, x_wipe_blocks, wipe_width,
+                           compptr->v_samp_factor, compptr->width_in_blocks);
         if (x_wipe_blocks > 0) {
-          dc_left_value = buffer[offset_y][x_wipe_blocks - 1][0];
+          dc_left_value = tj_coef_get(buffer, offset_y,
+                                      (int)x_wipe_blocks - 1, 0,
+                                      compptr->v_samp_factor,
+                                      compptr->width_in_blocks);
           if (wipe_right < compptr->width_in_blocks) {
-            dc_right_value = buffer[offset_y][wipe_right][0];
+            dc_right_value = tj_coef_get(buffer, offset_y, (int)wipe_right, 0,
+                                         compptr->v_samp_factor,
+                                         compptr->width_in_blocks);
             average = (dc_left_value + dc_right_value) >> 1;
           } else {
             average = dc_left_value;
           }
         } else if (wipe_right < compptr->width_in_blocks) {
-          average = buffer[offset_y][wipe_right][0];
+          average = tj_coef_get(buffer, offset_y, (int)wipe_right, 0,
+                                compptr->v_samp_factor,
+                                compptr->width_in_blocks);
         } else continue;
         for (blk_x = x_wipe_blocks; blk_x < wipe_right; blk_x++) {
-          buffer[offset_y][blk_x][0] = (JCOEF)average;
+          tj_coef_set(buffer, offset_y, (int)blk_x, 0, (JCOEF)average,
+                      compptr->v_samp_factor, compptr->width_in_blocks);
         }
       }
     }
@@ -729,56 +981,66 @@ do_reflect(j_decompress_ptr srcinfo, j_compress_ptr dstinfo,
   JDIMENSION src_blk_x, dst_blk_x;
   int ci, k, offset_y;
   JBLOCKARRAY buffer;
-  JBLOCKROW src_row_ptr, dst_row_ptr;
-  JCOEFPTR src_ptr, dst_ptr;
   jpeg_component_info *compptr;
 
   for (ci = 0; ci < dstinfo->num_components; ci++) {
-    compptr = dstinfo->comp_info + ci;
+    compptr = tj_ccomp_get(dstinfo, ci);
     x_wipe_blocks = x_crop_offset * compptr->h_samp_factor;
     wipe_width = drop_width * compptr->h_samp_factor;
     wipe_bottom = drop_height * compptr->v_samp_factor;
     for (y_wipe_blocks = 0; y_wipe_blocks < wipe_bottom;
          y_wipe_blocks += compptr->v_samp_factor) {
-      buffer = (*srcinfo->mem->access_virt_barray)
-        ((j_common_ptr)srcinfo, src_coef_arrays[ci], y_wipe_blocks,
+      buffer = (*tj_decompress_mem(srcinfo)->access_virt_barray)
+        (tj_common_decompress(srcinfo), tj_coef_array_get(src_coef_arrays, ci, srcinfo->num_components), y_wipe_blocks,
          (JDIMENSION)compptr->v_samp_factor, TRUE);
       for (offset_y = 0; offset_y < compptr->v_samp_factor; offset_y++) {
         if (x_wipe_blocks > 0) {
           /* Reflect from left */
-          dst_row_ptr = buffer[offset_y] + x_wipe_blocks;
           for (dst_blk_x = wipe_width; dst_blk_x > 0;) {
-            src_row_ptr = dst_row_ptr;     /* (re)set axis of reflection */
             for (src_blk_x = x_wipe_blocks;
                  src_blk_x > 0 && dst_blk_x > 0; src_blk_x--, dst_blk_x--) {
-              dst_ptr = *dst_row_ptr++;    /* destination goes right */
-              src_ptr = *(--src_row_ptr);  /* source goes left */
+              size_t dst_index = (size_t)x_wipe_blocks + wipe_width - dst_blk_x;
+              size_t src_index = (size_t)src_blk_x - 1;
               /* this unrolled loop doesn't need to know which row it's on... */
               for (k = 0; k < DCTSIZE2; k += 2) {
-                *dst_ptr++ = *src_ptr++;   /* copy even column */
-                *dst_ptr++ = -(*src_ptr++); /* copy odd column with sign change */
+                JCOEF even = tj_coef_get(buffer, offset_y, (int)src_index, k,
+                                         compptr->v_samp_factor,
+                                         compptr->width_in_blocks);
+                JCOEF odd = tj_coef_get(buffer, offset_y, (int)src_index, k + 1,
+                                        compptr->v_samp_factor,
+                                        compptr->width_in_blocks);
+                tj_coef_set(buffer, offset_y, (int)dst_index, k, even,
+                            compptr->v_samp_factor, compptr->width_in_blocks);
+                tj_coef_set(buffer, offset_y, (int)dst_index, k + 1, -odd,
+                            compptr->v_samp_factor, compptr->width_in_blocks);
               }
             }
           }
         } else if (compptr->width_in_blocks > x_wipe_blocks + wipe_width) {
           /* Reflect from right */
-          dst_row_ptr = buffer[offset_y] + x_wipe_blocks + wipe_width;
           for (dst_blk_x = wipe_width; dst_blk_x > 0;) {
-            src_row_ptr = dst_row_ptr;     /* (re)set axis of reflection */
             src_blk_x = compptr->width_in_blocks - x_wipe_blocks - wipe_width;
             for (; src_blk_x > 0 && dst_blk_x > 0; src_blk_x--, dst_blk_x--) {
-              dst_ptr = *(--dst_row_ptr);  /* destination goes left */
-              src_ptr = *src_row_ptr++;    /* source goes right */
+              size_t dst_index = (size_t)x_wipe_blocks + dst_blk_x - 1;
+              size_t src_index = (size_t)compptr->width_in_blocks - src_blk_x;
               /* this unrolled loop doesn't need to know which row it's on... */
               for (k = 0; k < DCTSIZE2; k += 2) {
-                *dst_ptr++ = *src_ptr++;   /* copy even column */
-                *dst_ptr++ = -(*src_ptr++); /* copy odd column with sign change */
+                JCOEF even = tj_coef_get(buffer, offset_y, (int)src_index, k,
+                                         compptr->v_samp_factor,
+                                         compptr->width_in_blocks);
+                JCOEF odd = tj_coef_get(buffer, offset_y, (int)src_index, k + 1,
+                                        compptr->v_samp_factor,
+                                        compptr->width_in_blocks);
+                tj_coef_set(buffer, offset_y, (int)dst_index, k, even,
+                            compptr->v_samp_factor, compptr->width_in_blocks);
+                tj_coef_set(buffer, offset_y, (int)dst_index, k + 1, -odd,
+                            compptr->v_samp_factor, compptr->width_in_blocks);
               }
             }
           }
         } else {
-          memset(buffer[offset_y] + x_wipe_blocks, 0,
-                 wipe_width * sizeof(JBLOCK));
+          tj_zero_block_rows(buffer, offset_y, x_wipe_blocks, wipe_width,
+                             compptr->v_samp_factor, compptr->width_in_blocks);
         }
       }
     }
@@ -796,7 +1058,6 @@ do_flip_h_no_crop(j_decompress_ptr srcinfo, j_compress_ptr dstinfo,
   JDIMENSION MCU_cols, comp_width, blk_x, blk_y, x_crop_blocks;
   int ci, k, offset_y;
   JBLOCKARRAY buffer;
-  JCOEFPTR ptr1, ptr2;
   JCOEF temp1, temp2;
   jpeg_component_info *compptr;
 
@@ -809,29 +1070,40 @@ do_flip_h_no_crop(j_decompress_ptr srcinfo, j_compress_ptr dstinfo,
              (dstinfo->max_h_samp_factor * dstinfo_min_DCT_h_scaled_size);
 
   for (ci = 0; ci < dstinfo->num_components; ci++) {
-    compptr = dstinfo->comp_info + ci;
+    compptr = tj_ccomp_get(dstinfo, ci);
     comp_width = MCU_cols * compptr->h_samp_factor;
     x_crop_blocks = x_crop_offset * compptr->h_samp_factor;
     for (blk_y = 0; blk_y < compptr->height_in_blocks;
          blk_y += compptr->v_samp_factor) {
-      buffer = (*srcinfo->mem->access_virt_barray)
-        ((j_common_ptr)srcinfo, src_coef_arrays[ci], blk_y,
+      buffer = (*tj_decompress_mem(srcinfo)->access_virt_barray)
+        (tj_common_decompress(srcinfo), tj_coef_array_get(src_coef_arrays, ci, srcinfo->num_components), blk_y,
          (JDIMENSION)compptr->v_samp_factor, TRUE);
       for (offset_y = 0; offset_y < compptr->v_samp_factor; offset_y++) {
         /* Do the mirroring */
         for (blk_x = 0; blk_x * 2 < comp_width; blk_x++) {
-          ptr1 = buffer[offset_y][blk_x];
-          ptr2 = buffer[offset_y][comp_width - blk_x - 1];
           /* this unrolled loop doesn't need to know which row it's on... */
           for (k = 0; k < DCTSIZE2; k += 2) {
-            temp1 = *ptr1;      /* swap even column */
-            temp2 = *ptr2;
-            *ptr1++ = temp2;
-            *ptr2++ = temp1;
-            temp1 = *ptr1;      /* swap odd column with sign change */
-            temp2 = *ptr2;
-            *ptr1++ = -temp2;
-            *ptr2++ = -temp1;
+            int right = (int)comp_width - (int)blk_x - 1;
+            temp1 = tj_coef_get(buffer, offset_y, (int)blk_x, k,
+                                compptr->v_samp_factor,
+                                compptr->width_in_blocks);
+            temp2 = tj_coef_get(buffer, offset_y, right, k,
+                                compptr->v_samp_factor,
+                                compptr->width_in_blocks);
+            tj_coef_set(buffer, offset_y, (int)blk_x, k, temp2,
+                        compptr->v_samp_factor, compptr->width_in_blocks);
+            tj_coef_set(buffer, offset_y, right, k, temp1,
+                        compptr->v_samp_factor, compptr->width_in_blocks);
+            temp1 = tj_coef_get(buffer, offset_y, (int)blk_x, k + 1,
+                                compptr->v_samp_factor,
+                                compptr->width_in_blocks);
+            temp2 = tj_coef_get(buffer, offset_y, right, k + 1,
+                                compptr->v_samp_factor,
+                                compptr->width_in_blocks);
+            tj_coef_set(buffer, offset_y, (int)blk_x, k + 1, -temp2,
+                        compptr->v_samp_factor, compptr->width_in_blocks);
+            tj_coef_set(buffer, offset_y, right, k + 1, -temp1,
+                        compptr->v_samp_factor, compptr->width_in_blocks);
           }
         }
         if (x_crop_blocks > 0) {
@@ -841,8 +1113,11 @@ do_flip_h_no_crop(j_decompress_ptr srcinfo, j_compress_ptr dstinfo,
            * source and destination areas.  Sigh.
            */
           for (blk_x = 0; blk_x < compptr->width_in_blocks; blk_x++) {
-            jcopy_block_row(buffer[offset_y] + blk_x + x_crop_blocks,
-                            buffer[offset_y] + blk_x, (JDIMENSION)1);
+            tj_copy_block_rows(buffer, offset_y, buffer, offset_y,
+                               blk_x + x_crop_blocks, blk_x, 1,
+                               compptr->v_samp_factor, compptr->v_samp_factor,
+                               compptr->width_in_blocks,
+                               compptr->width_in_blocks);
           }
         }
       }
@@ -862,8 +1137,6 @@ do_flip_h(j_decompress_ptr srcinfo, j_compress_ptr dstinfo,
   JDIMENSION x_crop_blocks, y_crop_blocks;
   int ci, k, offset_y;
   JBLOCKARRAY src_buffer, dst_buffer;
-  JBLOCKROW src_row_ptr, dst_row_ptr;
-  JCOEFPTR src_ptr, dst_ptr;
   jpeg_component_info *compptr;
 
   /* Here we must output into a separate array because we can't touch
@@ -874,37 +1147,45 @@ do_flip_h(j_decompress_ptr srcinfo, j_compress_ptr dstinfo,
              (dstinfo->max_h_samp_factor * dstinfo_min_DCT_h_scaled_size);
 
   for (ci = 0; ci < dstinfo->num_components; ci++) {
-    compptr = dstinfo->comp_info + ci;
+    compptr = tj_ccomp_get(dstinfo, ci);
     comp_width = MCU_cols * compptr->h_samp_factor;
     x_crop_blocks = x_crop_offset * compptr->h_samp_factor;
     y_crop_blocks = y_crop_offset * compptr->v_samp_factor;
     for (dst_blk_y = 0; dst_blk_y < compptr->height_in_blocks;
          dst_blk_y += compptr->v_samp_factor) {
-      dst_buffer = (*srcinfo->mem->access_virt_barray)
-        ((j_common_ptr)srcinfo, dst_coef_arrays[ci], dst_blk_y,
+      dst_buffer = (*tj_decompress_mem(srcinfo)->access_virt_barray)
+        (tj_common_decompress(srcinfo), tj_coef_array_get(dst_coef_arrays, ci, dstinfo->num_components), dst_blk_y,
          (JDIMENSION)compptr->v_samp_factor, TRUE);
-      src_buffer = (*srcinfo->mem->access_virt_barray)
-        ((j_common_ptr)srcinfo, src_coef_arrays[ci], dst_blk_y + y_crop_blocks,
+      src_buffer = (*tj_decompress_mem(srcinfo)->access_virt_barray)
+        (tj_common_decompress(srcinfo), tj_coef_array_get(src_coef_arrays, ci, srcinfo->num_components), dst_blk_y + y_crop_blocks,
          (JDIMENSION)compptr->v_samp_factor, FALSE);
       for (offset_y = 0; offset_y < compptr->v_samp_factor; offset_y++) {
-        dst_row_ptr = dst_buffer[offset_y];
-        src_row_ptr = src_buffer[offset_y];
         for (dst_blk_x = 0; dst_blk_x < compptr->width_in_blocks;
              dst_blk_x++) {
           if (x_crop_blocks + dst_blk_x < comp_width) {
             /* Do the mirrorable blocks */
-            dst_ptr = dst_row_ptr[dst_blk_x];
-            src_ptr = src_row_ptr[comp_width - x_crop_blocks - dst_blk_x - 1];
+            int src_index = (int)comp_width - (int)x_crop_blocks -
+              (int)dst_blk_x - 1;
             /* this unrolled loop doesn't need to know which row it's on... */
             for (k = 0; k < DCTSIZE2; k += 2) {
-              *dst_ptr++ = *src_ptr++;    /* copy even column */
-              *dst_ptr++ = -(*src_ptr++); /* copy odd column with sign
-                                             change */
+              JCOEF even = tj_coef_get(src_buffer, offset_y, src_index, k,
+                                       compptr->v_samp_factor,
+                                       compptr->width_in_blocks);
+              JCOEF odd = tj_coef_get(src_buffer, offset_y, src_index, k + 1,
+                                      compptr->v_samp_factor,
+                                      compptr->width_in_blocks);
+              tj_coef_set(dst_buffer, offset_y, (int)dst_blk_x, k, even,
+                          compptr->v_samp_factor, compptr->width_in_blocks);
+              tj_coef_set(dst_buffer, offset_y, (int)dst_blk_x, k + 1, -odd,
+                          compptr->v_samp_factor, compptr->width_in_blocks);
             }
           } else {
             /* Copy last partial block(s) verbatim */
-            jcopy_block_row(src_row_ptr + dst_blk_x + x_crop_blocks,
-                            dst_row_ptr + dst_blk_x, (JDIMENSION)1);
+            tj_copy_block_rows(src_buffer, offset_y, dst_buffer, offset_y,
+                               dst_blk_x + x_crop_blocks, dst_blk_x, 1,
+                               compptr->v_samp_factor, compptr->v_samp_factor,
+                               compptr->width_in_blocks,
+                               compptr->width_in_blocks);
           }
         }
       }
@@ -924,8 +1205,6 @@ do_flip_v(j_decompress_ptr srcinfo, j_compress_ptr dstinfo,
   JDIMENSION x_crop_blocks, y_crop_blocks;
   int ci, i, j, offset_y;
   JBLOCKARRAY src_buffer, dst_buffer;
-  JBLOCKROW src_row_ptr, dst_row_ptr;
-  JCOEFPTR src_ptr, dst_ptr;
   jpeg_component_info *compptr;
 
   /* We output into a separate array because we can't touch different
@@ -939,52 +1218,64 @@ do_flip_v(j_decompress_ptr srcinfo, j_compress_ptr dstinfo,
              (dstinfo->max_v_samp_factor * dstinfo_min_DCT_v_scaled_size);
 
   for (ci = 0; ci < dstinfo->num_components; ci++) {
-    compptr = dstinfo->comp_info + ci;
+    compptr = tj_ccomp_get(dstinfo, ci);
     comp_height = MCU_rows * compptr->v_samp_factor;
     x_crop_blocks = x_crop_offset * compptr->h_samp_factor;
     y_crop_blocks = y_crop_offset * compptr->v_samp_factor;
     for (dst_blk_y = 0; dst_blk_y < compptr->height_in_blocks;
          dst_blk_y += compptr->v_samp_factor) {
-      dst_buffer = (*srcinfo->mem->access_virt_barray)
-        ((j_common_ptr)srcinfo, dst_coef_arrays[ci], dst_blk_y,
+      dst_buffer = (*tj_decompress_mem(srcinfo)->access_virt_barray)
+        (tj_common_decompress(srcinfo), tj_coef_array_get(dst_coef_arrays, ci, dstinfo->num_components), dst_blk_y,
          (JDIMENSION)compptr->v_samp_factor, TRUE);
       if (y_crop_blocks + dst_blk_y < comp_height) {
         /* Row is within the mirrorable area. */
-        src_buffer = (*srcinfo->mem->access_virt_barray)
-          ((j_common_ptr)srcinfo, src_coef_arrays[ci],
+        src_buffer = (*tj_decompress_mem(srcinfo)->access_virt_barray)
+          (tj_common_decompress(srcinfo), tj_coef_array_get(src_coef_arrays, ci, srcinfo->num_components),
            comp_height - y_crop_blocks - dst_blk_y -
            (JDIMENSION)compptr->v_samp_factor,
            (JDIMENSION)compptr->v_samp_factor, FALSE);
       } else {
         /* Bottom-edge blocks will be copied verbatim. */
-        src_buffer = (*srcinfo->mem->access_virt_barray)
-          ((j_common_ptr)srcinfo, src_coef_arrays[ci],
+        src_buffer = (*tj_decompress_mem(srcinfo)->access_virt_barray)
+          (tj_common_decompress(srcinfo), tj_coef_array_get(src_coef_arrays, ci, srcinfo->num_components),
            dst_blk_y + y_crop_blocks,
            (JDIMENSION)compptr->v_samp_factor, FALSE);
       }
       for (offset_y = 0; offset_y < compptr->v_samp_factor; offset_y++) {
         if (y_crop_blocks + dst_blk_y < comp_height) {
           /* Row is within the mirrorable area. */
-          dst_row_ptr = dst_buffer[offset_y];
-          src_row_ptr = src_buffer[compptr->v_samp_factor - offset_y - 1];
-          src_row_ptr += x_crop_blocks;
+          int src_row = compptr->v_samp_factor - offset_y - 1;
           for (dst_blk_x = 0; dst_blk_x < compptr->width_in_blocks;
                dst_blk_x++) {
-            dst_ptr = dst_row_ptr[dst_blk_x];
-            src_ptr = src_row_ptr[dst_blk_x];
+            int src_block = (int)dst_blk_x + (int)x_crop_blocks;
             for (i = 0; i < DCTSIZE; i += 2) {
               /* copy even row */
               for (j = 0; j < DCTSIZE; j++)
-                *dst_ptr++ = *src_ptr++;
+                tj_coef_set(dst_buffer, offset_y, (int)dst_blk_x,
+                            i * DCTSIZE + j,
+                            tj_coef_get(src_buffer, src_row, src_block,
+                                        i * DCTSIZE + j,
+                                        compptr->v_samp_factor,
+                                        compptr->width_in_blocks),
+                            compptr->v_samp_factor, compptr->width_in_blocks);
               /* copy odd row with sign change */
               for (j = 0; j < DCTSIZE; j++)
-                *dst_ptr++ = -(*src_ptr++);
+                tj_coef_set(dst_buffer, offset_y, (int)dst_blk_x,
+                            (i + 1) * DCTSIZE + j,
+                            -tj_coef_get(src_buffer, src_row, src_block,
+                                         (i + 1) * DCTSIZE + j,
+                                         compptr->v_samp_factor,
+                                         compptr->width_in_blocks),
+                            compptr->v_samp_factor, compptr->width_in_blocks);
             }
           }
         } else {
           /* Just copy row verbatim. */
-          jcopy_block_row(src_buffer[offset_y] + x_crop_blocks,
-                          dst_buffer[offset_y], compptr->width_in_blocks);
+          tj_copy_block_rows(src_buffer, offset_y, dst_buffer, offset_y,
+                             x_crop_blocks, 0, compptr->width_in_blocks,
+                             compptr->v_samp_factor, compptr->v_samp_factor,
+                             compptr->width_in_blocks,
+                             compptr->width_in_blocks);
         }
       }
     }
@@ -1002,7 +1293,6 @@ do_transpose(j_decompress_ptr srcinfo, j_compress_ptr dstinfo,
   JDIMENSION dst_blk_x, dst_blk_y, x_crop_blocks, y_crop_blocks;
   int ci, i, j, offset_x, offset_y;
   JBLOCKARRAY src_buffer, dst_buffer;
-  JCOEFPTR src_ptr, dst_ptr;
   jpeg_component_info *compptr;
 
   /* Transposing pixels within a block just requires transposing the
@@ -1011,28 +1301,34 @@ do_transpose(j_decompress_ptr srcinfo, j_compress_ptr dstinfo,
    * process all the available DCT blocks for every component.
    */
   for (ci = 0; ci < dstinfo->num_components; ci++) {
-    compptr = dstinfo->comp_info + ci;
+    compptr = tj_ccomp_get(dstinfo, ci);
     x_crop_blocks = x_crop_offset * compptr->h_samp_factor;
     y_crop_blocks = y_crop_offset * compptr->v_samp_factor;
     for (dst_blk_y = 0; dst_blk_y < compptr->height_in_blocks;
          dst_blk_y += compptr->v_samp_factor) {
-      dst_buffer = (*srcinfo->mem->access_virt_barray)
-        ((j_common_ptr)srcinfo, dst_coef_arrays[ci], dst_blk_y,
+      dst_buffer = (*tj_decompress_mem(srcinfo)->access_virt_barray)
+        (tj_common_decompress(srcinfo), tj_coef_array_get(dst_coef_arrays, ci, dstinfo->num_components), dst_blk_y,
          (JDIMENSION)compptr->v_samp_factor, TRUE);
       for (offset_y = 0; offset_y < compptr->v_samp_factor; offset_y++) {
         for (dst_blk_x = 0; dst_blk_x < compptr->width_in_blocks;
              dst_blk_x += compptr->h_samp_factor) {
-          src_buffer = (*srcinfo->mem->access_virt_barray)
-            ((j_common_ptr)srcinfo, src_coef_arrays[ci],
+          src_buffer = (*tj_decompress_mem(srcinfo)->access_virt_barray)
+            (tj_common_decompress(srcinfo), tj_coef_array_get(src_coef_arrays, ci, srcinfo->num_components),
              dst_blk_x + x_crop_blocks,
              (JDIMENSION)compptr->h_samp_factor, FALSE);
           for (offset_x = 0; offset_x < compptr->h_samp_factor; offset_x++) {
-            dst_ptr = dst_buffer[offset_y][dst_blk_x + offset_x];
-            src_ptr =
-              src_buffer[offset_x][dst_blk_y + offset_y + y_crop_blocks];
             for (i = 0; i < DCTSIZE; i++)
               for (j = 0; j < DCTSIZE; j++)
-                dst_ptr[j * DCTSIZE + i] = src_ptr[i * DCTSIZE + j];
+                tj_coef_set(dst_buffer, offset_y,
+                            (int)dst_blk_x + offset_x, j * DCTSIZE + i,
+                            tj_coef_get(src_buffer, offset_x,
+                                        (int)dst_blk_y + offset_y +
+                                        (int)y_crop_blocks,
+                                        i * DCTSIZE + j,
+                                        compptr->h_samp_factor,
+                                        compptr->width_in_blocks),
+                            compptr->v_samp_factor,
+                            compptr->width_in_blocks);
           }
         }
       }
@@ -1056,7 +1352,6 @@ do_rot_90(j_decompress_ptr srcinfo, j_compress_ptr dstinfo,
   JDIMENSION x_crop_blocks, y_crop_blocks;
   int ci, i, j, offset_x, offset_y;
   JBLOCKARRAY src_buffer, dst_buffer;
-  JCOEFPTR src_ptr, dst_ptr;
   jpeg_component_info *compptr;
 
   /* Because of the horizontal mirror step, we can't process partial iMCUs
@@ -1067,52 +1362,72 @@ do_rot_90(j_decompress_ptr srcinfo, j_compress_ptr dstinfo,
              (dstinfo->max_h_samp_factor * dstinfo_min_DCT_h_scaled_size);
 
   for (ci = 0; ci < dstinfo->num_components; ci++) {
-    compptr = dstinfo->comp_info + ci;
+    compptr = tj_ccomp_get(dstinfo, ci);
     comp_width = MCU_cols * compptr->h_samp_factor;
     x_crop_blocks = x_crop_offset * compptr->h_samp_factor;
     y_crop_blocks = y_crop_offset * compptr->v_samp_factor;
     for (dst_blk_y = 0; dst_blk_y < compptr->height_in_blocks;
          dst_blk_y += compptr->v_samp_factor) {
-      dst_buffer = (*srcinfo->mem->access_virt_barray)
-        ((j_common_ptr)srcinfo, dst_coef_arrays[ci], dst_blk_y,
+      dst_buffer = (*tj_decompress_mem(srcinfo)->access_virt_barray)
+        (tj_common_decompress(srcinfo), tj_coef_array_get(dst_coef_arrays, ci, dstinfo->num_components), dst_blk_y,
          (JDIMENSION)compptr->v_samp_factor, TRUE);
       for (offset_y = 0; offset_y < compptr->v_samp_factor; offset_y++) {
         for (dst_blk_x = 0; dst_blk_x < compptr->width_in_blocks;
              dst_blk_x += compptr->h_samp_factor) {
           if (x_crop_blocks + dst_blk_x < comp_width) {
             /* Block is within the mirrorable area. */
-            src_buffer = (*srcinfo->mem->access_virt_barray)
-              ((j_common_ptr)srcinfo, src_coef_arrays[ci],
+            src_buffer = (*tj_decompress_mem(srcinfo)->access_virt_barray)
+              (tj_common_decompress(srcinfo), tj_coef_array_get(src_coef_arrays, ci, srcinfo->num_components),
                comp_width - x_crop_blocks - dst_blk_x -
                (JDIMENSION)compptr->h_samp_factor,
                (JDIMENSION)compptr->h_samp_factor, FALSE);
           } else {
             /* Edge blocks are transposed but not mirrored. */
-            src_buffer = (*srcinfo->mem->access_virt_barray)
-              ((j_common_ptr)srcinfo, src_coef_arrays[ci],
+            src_buffer = (*tj_decompress_mem(srcinfo)->access_virt_barray)
+              (tj_common_decompress(srcinfo), tj_coef_array_get(src_coef_arrays, ci, srcinfo->num_components),
                dst_blk_x + x_crop_blocks,
                (JDIMENSION)compptr->h_samp_factor, FALSE);
           }
           for (offset_x = 0; offset_x < compptr->h_samp_factor; offset_x++) {
-            dst_ptr = dst_buffer[offset_y][dst_blk_x + offset_x];
             if (x_crop_blocks + dst_blk_x < comp_width) {
               /* Block is within the mirrorable area. */
-              src_ptr = src_buffer[compptr->h_samp_factor - offset_x - 1]
-                [dst_blk_y + offset_y + y_crop_blocks];
-              for (i = 0; i < DCTSIZE; i++) {
+              int src_row = compptr->h_samp_factor - offset_x - 1;
+              int src_block = (int)dst_blk_y + offset_y + (int)y_crop_blocks;
+              for (i = 0; i < DCTSIZE; i += 2) {
                 for (j = 0; j < DCTSIZE; j++)
-                  dst_ptr[j * DCTSIZE + i] = src_ptr[i * DCTSIZE + j];
-                i++;
+                  tj_coef_set(dst_buffer, offset_y,
+                              (int)dst_blk_x + offset_x, j * DCTSIZE + i,
+                              tj_coef_get(src_buffer, src_row, src_block,
+                                          i * DCTSIZE + j,
+                                          compptr->h_samp_factor,
+                                          compptr->width_in_blocks),
+                              compptr->v_samp_factor,
+                              compptr->width_in_blocks);
                 for (j = 0; j < DCTSIZE; j++)
-                  dst_ptr[j * DCTSIZE + i] = -src_ptr[i * DCTSIZE + j];
+                  tj_coef_set(dst_buffer, offset_y,
+                              (int)dst_blk_x + offset_x,
+                              j * DCTSIZE + i + 1,
+                              -tj_coef_get(src_buffer, src_row, src_block,
+                                           (i + 1) * DCTSIZE + j,
+                                           compptr->h_samp_factor,
+                                           compptr->width_in_blocks),
+                              compptr->v_samp_factor,
+                              compptr->width_in_blocks);
               }
             } else {
               /* Edge blocks are transposed but not mirrored. */
-              src_ptr = src_buffer[offset_x]
-                [dst_blk_y + offset_y + y_crop_blocks];
               for (i = 0; i < DCTSIZE; i++)
                 for (j = 0; j < DCTSIZE; j++)
-                  dst_ptr[j * DCTSIZE + i] = src_ptr[i * DCTSIZE + j];
+                  tj_coef_set(dst_buffer, offset_y,
+                              (int)dst_blk_x + offset_x, j * DCTSIZE + i,
+                              tj_coef_get(src_buffer, offset_x,
+                                          (int)dst_blk_y + offset_y +
+                                          (int)y_crop_blocks,
+                                          i * DCTSIZE + j,
+                                          compptr->h_samp_factor,
+                                          compptr->width_in_blocks),
+                              compptr->v_samp_factor,
+                              compptr->width_in_blocks);
             }
           }
         }
@@ -1137,7 +1452,6 @@ do_rot_270(j_decompress_ptr srcinfo, j_compress_ptr dstinfo,
   JDIMENSION x_crop_blocks, y_crop_blocks;
   int ci, i, j, offset_x, offset_y;
   JBLOCKARRAY src_buffer, dst_buffer;
-  JCOEFPTR src_ptr, dst_ptr;
   jpeg_component_info *compptr;
 
   /* Because of the horizontal mirror step, we can't process partial iMCUs
@@ -1148,42 +1462,62 @@ do_rot_270(j_decompress_ptr srcinfo, j_compress_ptr dstinfo,
              (dstinfo->max_v_samp_factor * dstinfo_min_DCT_v_scaled_size);
 
   for (ci = 0; ci < dstinfo->num_components; ci++) {
-    compptr = dstinfo->comp_info + ci;
+    compptr = tj_ccomp_get(dstinfo, ci);
     comp_height = MCU_rows * compptr->v_samp_factor;
     x_crop_blocks = x_crop_offset * compptr->h_samp_factor;
     y_crop_blocks = y_crop_offset * compptr->v_samp_factor;
     for (dst_blk_y = 0; dst_blk_y < compptr->height_in_blocks;
          dst_blk_y += compptr->v_samp_factor) {
-      dst_buffer = (*srcinfo->mem->access_virt_barray)
-        ((j_common_ptr)srcinfo, dst_coef_arrays[ci], dst_blk_y,
+      dst_buffer = (*tj_decompress_mem(srcinfo)->access_virt_barray)
+        (tj_common_decompress(srcinfo), tj_coef_array_get(dst_coef_arrays, ci, dstinfo->num_components), dst_blk_y,
          (JDIMENSION)compptr->v_samp_factor, TRUE);
       for (offset_y = 0; offset_y < compptr->v_samp_factor; offset_y++) {
         for (dst_blk_x = 0; dst_blk_x < compptr->width_in_blocks;
              dst_blk_x += compptr->h_samp_factor) {
-          src_buffer = (*srcinfo->mem->access_virt_barray)
-            ((j_common_ptr)srcinfo, src_coef_arrays[ci],
+          src_buffer = (*tj_decompress_mem(srcinfo)->access_virt_barray)
+            (tj_common_decompress(srcinfo), tj_coef_array_get(src_coef_arrays, ci, srcinfo->num_components),
              dst_blk_x + x_crop_blocks,
              (JDIMENSION)compptr->h_samp_factor, FALSE);
           for (offset_x = 0; offset_x < compptr->h_samp_factor; offset_x++) {
-            dst_ptr = dst_buffer[offset_y][dst_blk_x + offset_x];
             if (y_crop_blocks + dst_blk_y < comp_height) {
               /* Block is within the mirrorable area. */
-              src_ptr = src_buffer[offset_x]
-                [comp_height - y_crop_blocks - dst_blk_y - offset_y - 1];
+              int src_block = (int)comp_height - (int)y_crop_blocks -
+                (int)dst_blk_y - offset_y - 1;
               for (i = 0; i < DCTSIZE; i++) {
-                for (j = 0; j < DCTSIZE; j++) {
-                  dst_ptr[j * DCTSIZE + i] = src_ptr[i * DCTSIZE + j];
-                  j++;
-                  dst_ptr[j * DCTSIZE + i] = -src_ptr[i * DCTSIZE + j];
+                for (j = 0; j < DCTSIZE; j += 2) {
+                  tj_coef_set(dst_buffer, offset_y,
+                              (int)dst_blk_x + offset_x, j * DCTSIZE + i,
+                              tj_coef_get(src_buffer, offset_x, src_block,
+                                          i * DCTSIZE + j,
+                                          compptr->h_samp_factor,
+                                          compptr->width_in_blocks),
+                              compptr->v_samp_factor,
+                              compptr->width_in_blocks);
+                  tj_coef_set(dst_buffer, offset_y,
+                              (int)dst_blk_x + offset_x,
+                              (j + 1) * DCTSIZE + i,
+                              -tj_coef_get(src_buffer, offset_x, src_block,
+                                           i * DCTSIZE + j + 1,
+                                           compptr->h_samp_factor,
+                                           compptr->width_in_blocks),
+                              compptr->v_samp_factor,
+                              compptr->width_in_blocks);
                 }
               }
             } else {
               /* Edge blocks are transposed but not mirrored. */
-              src_ptr = src_buffer[offset_x]
-                [dst_blk_y + offset_y + y_crop_blocks];
               for (i = 0; i < DCTSIZE; i++)
                 for (j = 0; j < DCTSIZE; j++)
-                  dst_ptr[j * DCTSIZE + i] = src_ptr[i * DCTSIZE + j];
+                  tj_coef_set(dst_buffer, offset_y,
+                              (int)dst_blk_x + offset_x, j * DCTSIZE + i,
+                              tj_coef_get(src_buffer, offset_x,
+                                          (int)dst_blk_y + offset_y +
+                                          (int)y_crop_blocks,
+                                          i * DCTSIZE + j,
+                                          compptr->h_samp_factor,
+                                          compptr->width_in_blocks),
+                              compptr->v_samp_factor,
+                              compptr->width_in_blocks);
             }
           }
         }
@@ -1214,15 +1548,15 @@ do_roll(j_decompress_ptr srcinfo, j_compress_ptr dstinfo,
              (dstinfo->max_v_samp_factor * dstinfo_min_DCT_v_scaled_size);
 
   for (ci = 0; ci < dstinfo->num_components; ci++) {
-    compptr = dstinfo->comp_info + ci;
+    compptr = tj_ccomp_get(dstinfo, ci);
     comp_width = MCU_cols * compptr->h_samp_factor;
     comp_height = MCU_rows * compptr->v_samp_factor;
     x_shift_blocks = x_shift_offset * compptr->h_samp_factor;
     y_shift_blocks = y_shift_offset * compptr->v_samp_factor;
     for (dst_blk_y = 0; dst_blk_y < compptr->height_in_blocks;
          dst_blk_y += compptr->v_samp_factor) {
-      dst_buffer = (*srcinfo->mem->access_virt_barray)
-        ((j_common_ptr)srcinfo, dst_coef_arrays[ci], dst_blk_y,
+      dst_buffer = (*tj_decompress_mem(srcinfo)->access_virt_barray)
+        (tj_common_decompress(srcinfo), tj_coef_array_get(dst_coef_arrays, ci, dstinfo->num_components), dst_blk_y,
          (JDIMENSION)compptr->v_samp_factor, TRUE);
       for (offset_y = 0; offset_y < compptr->v_samp_factor; offset_y++) {
         for (dst_blk_x = 0; dst_blk_x < compptr->width_in_blocks;
@@ -1242,11 +1576,14 @@ do_roll(j_decompress_ptr srcinfo, j_compress_ptr dstinfo,
             src_blk_y = dst_blk_y;
           if (dst_blk_x >= comp_width)
             src_blk_x = dst_blk_x;
-          src_buffer = (*srcinfo->mem->access_virt_barray)
-            ((j_common_ptr)srcinfo, src_coef_arrays[ci], src_blk_y,
+          src_buffer = (*tj_decompress_mem(srcinfo)->access_virt_barray)
+            (tj_common_decompress(srcinfo), tj_coef_array_get(src_coef_arrays, ci, srcinfo->num_components), src_blk_y,
              (JDIMENSION)compptr->v_samp_factor, FALSE);
-          jcopy_block_row(src_buffer[offset_y] + src_blk_x,
-                          dst_buffer[offset_y] + dst_blk_x, (JDIMENSION)1);
+          tj_copy_block_rows(src_buffer, offset_y, dst_buffer, offset_y,
+                             src_blk_x, dst_blk_x, 1,
+                             compptr->v_samp_factor, compptr->v_samp_factor,
+                             compptr->width_in_blocks,
+                             compptr->width_in_blocks);
         }
       }
     }
@@ -1269,8 +1606,6 @@ do_rot_180(j_decompress_ptr srcinfo, j_compress_ptr dstinfo,
   JDIMENSION x_crop_blocks, y_crop_blocks;
   int ci, i, j, offset_y;
   JBLOCKARRAY src_buffer, dst_buffer;
-  JBLOCKROW src_row_ptr, dst_row_ptr;
-  JCOEFPTR src_ptr, dst_ptr;
   jpeg_component_info *compptr;
 
   MCU_cols = srcinfo->output_width /
@@ -1279,83 +1614,134 @@ do_rot_180(j_decompress_ptr srcinfo, j_compress_ptr dstinfo,
              (dstinfo->max_v_samp_factor * dstinfo_min_DCT_v_scaled_size);
 
   for (ci = 0; ci < dstinfo->num_components; ci++) {
-    compptr = dstinfo->comp_info + ci;
+    compptr = tj_ccomp_get(dstinfo, ci);
     comp_width = MCU_cols * compptr->h_samp_factor;
     comp_height = MCU_rows * compptr->v_samp_factor;
     x_crop_blocks = x_crop_offset * compptr->h_samp_factor;
     y_crop_blocks = y_crop_offset * compptr->v_samp_factor;
     for (dst_blk_y = 0; dst_blk_y < compptr->height_in_blocks;
          dst_blk_y += compptr->v_samp_factor) {
-      dst_buffer = (*srcinfo->mem->access_virt_barray)
-        ((j_common_ptr)srcinfo, dst_coef_arrays[ci], dst_blk_y,
+      dst_buffer = (*tj_decompress_mem(srcinfo)->access_virt_barray)
+        (tj_common_decompress(srcinfo), tj_coef_array_get(dst_coef_arrays, ci, dstinfo->num_components), dst_blk_y,
          (JDIMENSION)compptr->v_samp_factor, TRUE);
       if (y_crop_blocks + dst_blk_y < comp_height) {
         /* Row is within the vertically mirrorable area. */
-        src_buffer = (*srcinfo->mem->access_virt_barray)
-          ((j_common_ptr)srcinfo, src_coef_arrays[ci],
+        src_buffer = (*tj_decompress_mem(srcinfo)->access_virt_barray)
+          (tj_common_decompress(srcinfo), tj_coef_array_get(src_coef_arrays, ci, srcinfo->num_components),
            comp_height - y_crop_blocks - dst_blk_y -
            (JDIMENSION)compptr->v_samp_factor,
            (JDIMENSION)compptr->v_samp_factor, FALSE);
       } else {
         /* Bottom-edge rows are only mirrored horizontally. */
-        src_buffer = (*srcinfo->mem->access_virt_barray)
-          ((j_common_ptr)srcinfo, src_coef_arrays[ci],
+        src_buffer = (*tj_decompress_mem(srcinfo)->access_virt_barray)
+          (tj_common_decompress(srcinfo), tj_coef_array_get(src_coef_arrays, ci, srcinfo->num_components),
            dst_blk_y + y_crop_blocks,
            (JDIMENSION)compptr->v_samp_factor, FALSE);
       }
       for (offset_y = 0; offset_y < compptr->v_samp_factor; offset_y++) {
-        dst_row_ptr = dst_buffer[offset_y];
         if (y_crop_blocks + dst_blk_y < comp_height) {
           /* Row is within the mirrorable area. */
-          src_row_ptr = src_buffer[compptr->v_samp_factor - offset_y - 1];
+          int src_row = compptr->v_samp_factor - offset_y - 1;
           for (dst_blk_x = 0; dst_blk_x < compptr->width_in_blocks;
                dst_blk_x++) {
-            dst_ptr = dst_row_ptr[dst_blk_x];
             if (x_crop_blocks + dst_blk_x < comp_width) {
               /* Process the blocks that can be mirrored both ways. */
-              src_ptr =
-                src_row_ptr[comp_width - x_crop_blocks - dst_blk_x - 1];
+              int src_block = (int)comp_width - (int)x_crop_blocks -
+                (int)dst_blk_x - 1;
               for (i = 0; i < DCTSIZE; i += 2) {
                 /* For even row, negate every odd column. */
                 for (j = 0; j < DCTSIZE; j += 2) {
-                  *dst_ptr++ = *src_ptr++;
-                  *dst_ptr++ = -(*src_ptr++);
+                  tj_coef_set(dst_buffer, offset_y, (int)dst_blk_x,
+                              i * DCTSIZE + j,
+                              tj_coef_get(src_buffer, src_row, src_block,
+                                          i * DCTSIZE + j,
+                                          compptr->v_samp_factor,
+                                          compptr->width_in_blocks),
+                              compptr->v_samp_factor,
+                              compptr->width_in_blocks);
+                  tj_coef_set(dst_buffer, offset_y, (int)dst_blk_x,
+                              i * DCTSIZE + j + 1,
+                              -tj_coef_get(src_buffer, src_row, src_block,
+                                           i * DCTSIZE + j + 1,
+                                           compptr->v_samp_factor,
+                                           compptr->width_in_blocks),
+                              compptr->v_samp_factor,
+                              compptr->width_in_blocks);
                 }
                 /* For odd row, negate every even column. */
                 for (j = 0; j < DCTSIZE; j += 2) {
-                  *dst_ptr++ = -(*src_ptr++);
-                  *dst_ptr++ = *src_ptr++;
+                  tj_coef_set(dst_buffer, offset_y, (int)dst_blk_x,
+                              (i + 1) * DCTSIZE + j,
+                              -tj_coef_get(src_buffer, src_row, src_block,
+                                           (i + 1) * DCTSIZE + j,
+                                           compptr->v_samp_factor,
+                                           compptr->width_in_blocks),
+                              compptr->v_samp_factor,
+                              compptr->width_in_blocks);
+                  tj_coef_set(dst_buffer, offset_y, (int)dst_blk_x,
+                              (i + 1) * DCTSIZE + j + 1,
+                              tj_coef_get(src_buffer, src_row, src_block,
+                                          (i + 1) * DCTSIZE + j + 1,
+                                          compptr->v_samp_factor,
+                                          compptr->width_in_blocks),
+                              compptr->v_samp_factor,
+                              compptr->width_in_blocks);
                 }
               }
             } else {
               /* Any remaining right-edge blocks are only mirrored vertically. */
-              src_ptr = src_row_ptr[x_crop_blocks + dst_blk_x];
+              int src_block = (int)x_crop_blocks + (int)dst_blk_x;
               for (i = 0; i < DCTSIZE; i += 2) {
                 for (j = 0; j < DCTSIZE; j++)
-                  *dst_ptr++ = *src_ptr++;
+                  tj_coef_set(dst_buffer, offset_y, (int)dst_blk_x,
+                              i * DCTSIZE + j,
+                              tj_coef_get(src_buffer, src_row, src_block,
+                                          i * DCTSIZE + j,
+                                          compptr->v_samp_factor,
+                                          compptr->width_in_blocks),
+                              compptr->v_samp_factor,
+                              compptr->width_in_blocks);
                 for (j = 0; j < DCTSIZE; j++)
-                  *dst_ptr++ = -(*src_ptr++);
+                  tj_coef_set(dst_buffer, offset_y, (int)dst_blk_x,
+                              (i + 1) * DCTSIZE + j,
+                              -tj_coef_get(src_buffer, src_row, src_block,
+                                           (i + 1) * DCTSIZE + j,
+                                           compptr->v_samp_factor,
+                                           compptr->width_in_blocks),
+                              compptr->v_samp_factor,
+                              compptr->width_in_blocks);
               }
             }
           }
         } else {
           /* Remaining rows are just mirrored horizontally. */
-          src_row_ptr = src_buffer[offset_y];
           for (dst_blk_x = 0; dst_blk_x < compptr->width_in_blocks;
                dst_blk_x++) {
             if (x_crop_blocks + dst_blk_x < comp_width) {
               /* Process the blocks that can be mirrored. */
-              dst_ptr = dst_row_ptr[dst_blk_x];
-              src_ptr =
-                src_row_ptr[comp_width - x_crop_blocks - dst_blk_x - 1];
+              int src_block = (int)comp_width - (int)x_crop_blocks -
+                (int)dst_blk_x - 1;
               for (i = 0; i < DCTSIZE2; i += 2) {
-                *dst_ptr++ = *src_ptr++;
-                *dst_ptr++ = -(*src_ptr++);
+                tj_coef_set(dst_buffer, offset_y, (int)dst_blk_x, i,
+                            tj_coef_get(src_buffer, offset_y, src_block, i,
+                                        compptr->v_samp_factor,
+                                        compptr->width_in_blocks),
+                            compptr->v_samp_factor,
+                            compptr->width_in_blocks);
+                tj_coef_set(dst_buffer, offset_y, (int)dst_blk_x, i + 1,
+                            -tj_coef_get(src_buffer, offset_y, src_block, i + 1,
+                                         compptr->v_samp_factor,
+                                         compptr->width_in_blocks),
+                            compptr->v_samp_factor,
+                            compptr->width_in_blocks);
               }
             } else {
               /* Any remaining right-edge blocks are only copied. */
-              jcopy_block_row(src_row_ptr + dst_blk_x + x_crop_blocks,
-                              dst_row_ptr + dst_blk_x, (JDIMENSION)1);
+              tj_copy_block_rows(src_buffer, offset_y, dst_buffer, offset_y,
+                                 dst_blk_x + x_crop_blocks, dst_blk_x, 1,
+                                 compptr->v_samp_factor, compptr->v_samp_factor,
+                                 compptr->width_in_blocks,
+                                 compptr->width_in_blocks);
             }
           }
         }
@@ -1384,7 +1770,6 @@ do_transverse(j_decompress_ptr srcinfo, j_compress_ptr dstinfo,
   JDIMENSION x_crop_blocks, y_crop_blocks;
   int ci, i, j, offset_x, offset_y;
   JBLOCKARRAY src_buffer, dst_buffer;
-  JCOEFPTR src_ptr, dst_ptr;
   jpeg_component_info *compptr;
 
   MCU_cols = srcinfo->output_height /
@@ -1393,83 +1778,144 @@ do_transverse(j_decompress_ptr srcinfo, j_compress_ptr dstinfo,
              (dstinfo->max_v_samp_factor * dstinfo_min_DCT_v_scaled_size);
 
   for (ci = 0; ci < dstinfo->num_components; ci++) {
-    compptr = dstinfo->comp_info + ci;
+    compptr = tj_ccomp_get(dstinfo, ci);
     comp_width = MCU_cols * compptr->h_samp_factor;
     comp_height = MCU_rows * compptr->v_samp_factor;
     x_crop_blocks = x_crop_offset * compptr->h_samp_factor;
     y_crop_blocks = y_crop_offset * compptr->v_samp_factor;
     for (dst_blk_y = 0; dst_blk_y < compptr->height_in_blocks;
          dst_blk_y += compptr->v_samp_factor) {
-      dst_buffer = (*srcinfo->mem->access_virt_barray)
-        ((j_common_ptr)srcinfo, dst_coef_arrays[ci], dst_blk_y,
+      dst_buffer = (*tj_decompress_mem(srcinfo)->access_virt_barray)
+        (tj_common_decompress(srcinfo), tj_coef_array_get(dst_coef_arrays, ci, dstinfo->num_components), dst_blk_y,
          (JDIMENSION)compptr->v_samp_factor, TRUE);
       for (offset_y = 0; offset_y < compptr->v_samp_factor; offset_y++) {
         for (dst_blk_x = 0; dst_blk_x < compptr->width_in_blocks;
              dst_blk_x += compptr->h_samp_factor) {
           if (x_crop_blocks + dst_blk_x < comp_width) {
             /* Block is within the mirrorable area. */
-            src_buffer = (*srcinfo->mem->access_virt_barray)
-              ((j_common_ptr)srcinfo, src_coef_arrays[ci],
+            src_buffer = (*tj_decompress_mem(srcinfo)->access_virt_barray)
+              (tj_common_decompress(srcinfo), tj_coef_array_get(src_coef_arrays, ci, srcinfo->num_components),
                comp_width - x_crop_blocks - dst_blk_x -
                (JDIMENSION)compptr->h_samp_factor,
                (JDIMENSION)compptr->h_samp_factor, FALSE);
           } else {
-            src_buffer = (*srcinfo->mem->access_virt_barray)
-              ((j_common_ptr)srcinfo, src_coef_arrays[ci],
+            src_buffer = (*tj_decompress_mem(srcinfo)->access_virt_barray)
+              (tj_common_decompress(srcinfo), tj_coef_array_get(src_coef_arrays, ci, srcinfo->num_components),
                dst_blk_x + x_crop_blocks,
                (JDIMENSION)compptr->h_samp_factor, FALSE);
           }
           for (offset_x = 0; offset_x < compptr->h_samp_factor; offset_x++) {
-            dst_ptr = dst_buffer[offset_y][dst_blk_x + offset_x];
             if (y_crop_blocks + dst_blk_y < comp_height) {
               if (x_crop_blocks + dst_blk_x < comp_width) {
                 /* Block is within the mirrorable area. */
-                src_ptr = src_buffer[compptr->h_samp_factor - offset_x - 1]
-                  [comp_height - y_crop_blocks - dst_blk_y - offset_y - 1];
-                for (i = 0; i < DCTSIZE; i++) {
-                  for (j = 0; j < DCTSIZE; j++) {
-                    dst_ptr[j * DCTSIZE + i] = src_ptr[i * DCTSIZE + j];
-                    j++;
-                    dst_ptr[j * DCTSIZE + i] = -src_ptr[i * DCTSIZE + j];
-                  }
-                  i++;
-                  for (j = 0; j < DCTSIZE; j++) {
-                    dst_ptr[j * DCTSIZE + i] = -src_ptr[i * DCTSIZE + j];
-                    j++;
-                    dst_ptr[j * DCTSIZE + i] = src_ptr[i * DCTSIZE + j];
+                int src_row = compptr->h_samp_factor - offset_x - 1;
+                int src_block = (int)comp_height - (int)y_crop_blocks -
+                  (int)dst_blk_y - offset_y - 1;
+                for (i = 0; i < DCTSIZE; i += 2) {
+                  for (j = 0; j < DCTSIZE; j += 2) {
+                    tj_coef_set(dst_buffer, offset_y,
+                                (int)dst_blk_x + offset_x, j * DCTSIZE + i,
+                                tj_coef_get(src_buffer, src_row, src_block,
+                                            i * DCTSIZE + j,
+                                            compptr->h_samp_factor,
+                                            compptr->width_in_blocks),
+                                compptr->v_samp_factor,
+                                compptr->width_in_blocks);
+                    tj_coef_set(dst_buffer, offset_y,
+                                (int)dst_blk_x + offset_x,
+                                (j + 1) * DCTSIZE + i,
+                                -tj_coef_get(src_buffer, src_row, src_block,
+                                             i * DCTSIZE + j + 1,
+                                             compptr->h_samp_factor,
+                                             compptr->width_in_blocks),
+                                compptr->v_samp_factor,
+                                compptr->width_in_blocks);
+                    tj_coef_set(dst_buffer, offset_y,
+                                (int)dst_blk_x + offset_x,
+                                j * DCTSIZE + i + 1,
+                                -tj_coef_get(src_buffer, src_row, src_block,
+                                             (i + 1) * DCTSIZE + j,
+                                             compptr->h_samp_factor,
+                                             compptr->width_in_blocks),
+                                compptr->v_samp_factor,
+                                compptr->width_in_blocks);
+                    tj_coef_set(dst_buffer, offset_y,
+                                (int)dst_blk_x + offset_x,
+                                (j + 1) * DCTSIZE + i + 1,
+                                tj_coef_get(src_buffer, src_row, src_block,
+                                            (i + 1) * DCTSIZE + j + 1,
+                                            compptr->h_samp_factor,
+                                            compptr->width_in_blocks),
+                                compptr->v_samp_factor,
+                                compptr->width_in_blocks);
                   }
                 }
               } else {
                 /* Right-edge blocks are mirrored in y only */
-                src_ptr = src_buffer[offset_x]
-                  [comp_height - y_crop_blocks - dst_blk_y - offset_y - 1];
+                int src_block = (int)comp_height - (int)y_crop_blocks -
+                  (int)dst_blk_y - offset_y - 1;
                 for (i = 0; i < DCTSIZE; i++) {
-                  for (j = 0; j < DCTSIZE; j++) {
-                    dst_ptr[j * DCTSIZE + i] = src_ptr[i * DCTSIZE + j];
-                    j++;
-                    dst_ptr[j * DCTSIZE + i] = -src_ptr[i * DCTSIZE + j];
+                  for (j = 0; j < DCTSIZE; j += 2) {
+                    tj_coef_set(dst_buffer, offset_y,
+                                (int)dst_blk_x + offset_x, j * DCTSIZE + i,
+                                tj_coef_get(src_buffer, offset_x, src_block,
+                                            i * DCTSIZE + j,
+                                            compptr->h_samp_factor,
+                                            compptr->width_in_blocks),
+                                compptr->v_samp_factor,
+                                compptr->width_in_blocks);
+                    tj_coef_set(dst_buffer, offset_y,
+                                (int)dst_blk_x + offset_x,
+                                (j + 1) * DCTSIZE + i,
+                                -tj_coef_get(src_buffer, offset_x, src_block,
+                                             i * DCTSIZE + j + 1,
+                                             compptr->h_samp_factor,
+                                             compptr->width_in_blocks),
+                                compptr->v_samp_factor,
+                                compptr->width_in_blocks);
                   }
                 }
               }
             } else {
               if (x_crop_blocks + dst_blk_x < comp_width) {
                 /* Bottom-edge blocks are mirrored in x only */
-                src_ptr = src_buffer[compptr->h_samp_factor - offset_x - 1]
-                  [dst_blk_y + offset_y + y_crop_blocks];
-                for (i = 0; i < DCTSIZE; i++) {
+                int src_row = compptr->h_samp_factor - offset_x - 1;
+                int src_block = (int)dst_blk_y + offset_y + (int)y_crop_blocks;
+                for (i = 0; i < DCTSIZE; i += 2) {
                   for (j = 0; j < DCTSIZE; j++)
-                    dst_ptr[j * DCTSIZE + i] = src_ptr[i * DCTSIZE + j];
-                  i++;
+                    tj_coef_set(dst_buffer, offset_y,
+                                (int)dst_blk_x + offset_x, j * DCTSIZE + i,
+                                tj_coef_get(src_buffer, src_row, src_block,
+                                            i * DCTSIZE + j,
+                                            compptr->h_samp_factor,
+                                            compptr->width_in_blocks),
+                                compptr->v_samp_factor,
+                                compptr->width_in_blocks);
                   for (j = 0; j < DCTSIZE; j++)
-                    dst_ptr[j * DCTSIZE + i] = -src_ptr[i * DCTSIZE + j];
+                    tj_coef_set(dst_buffer, offset_y,
+                                (int)dst_blk_x + offset_x,
+                                j * DCTSIZE + i + 1,
+                                -tj_coef_get(src_buffer, src_row, src_block,
+                                             (i + 1) * DCTSIZE + j,
+                                             compptr->h_samp_factor,
+                                             compptr->width_in_blocks),
+                                compptr->v_samp_factor,
+                                compptr->width_in_blocks);
                 }
               } else {
                 /* At lower right corner, just transpose, no mirroring */
-                src_ptr = src_buffer[offset_x]
-                  [dst_blk_y + offset_y + y_crop_blocks];
                 for (i = 0; i < DCTSIZE; i++)
                   for (j = 0; j < DCTSIZE; j++)
-                    dst_ptr[j * DCTSIZE + i] = src_ptr[i * DCTSIZE + j];
+                    tj_coef_set(dst_buffer, offset_y,
+                                (int)dst_blk_x + offset_x, j * DCTSIZE + i,
+                                tj_coef_get(src_buffer, offset_x,
+                                            (int)dst_blk_y + offset_y +
+                                            (int)y_crop_blocks,
+                                            i * DCTSIZE + j,
+                                            compptr->h_samp_factor,
+                                            compptr->width_in_blocks),
+                                compptr->v_samp_factor,
+                                compptr->width_in_blocks);
               }
             }
           }
@@ -1623,7 +2069,8 @@ GLOBAL(boolean)
 jtransform_request_workspace(j_decompress_ptr srcinfo,
                              jpeg_transform_info *info)
 {
-  jvirt_barray_ptr *coef_arrays;
+  jvirt_barray_ptr *J_NULLABLE coef_arrays;
+  TJ_VIEW(jvirt_barray_ptr) coef_arrays_view;
   boolean need_workspace, transpose_it;
   jpeg_component_info *compptr;
   JDIMENSION xoffset, yoffset, dtemp;
@@ -1800,23 +2247,23 @@ jtransform_request_workspace(j_decompress_ptr srcinfo,
       if (info->drop_width != 0 && info->drop_height != 0)
         for (ci = 0; ci < info->num_components &&
                      ci < info->drop_ptr->num_components; ci++) {
-          if (info->drop_ptr->comp_info[ci].h_samp_factor *
+          if (tj_dcomp_get(info->drop_ptr, ci)->h_samp_factor *
               srcinfo->max_h_samp_factor !=
-              srcinfo->comp_info[ci].h_samp_factor *
+              tj_dcomp_get(srcinfo, ci)->h_samp_factor *
               info->drop_ptr->max_h_samp_factor)
             ERREXIT6(srcinfo, JERR_BAD_DROP_SAMPLING, ci,
-              info->drop_ptr->comp_info[ci].h_samp_factor,
+              tj_dcomp_get(info->drop_ptr, ci)->h_samp_factor,
               info->drop_ptr->max_h_samp_factor,
-              srcinfo->comp_info[ci].h_samp_factor,
+              tj_dcomp_get(srcinfo, ci)->h_samp_factor,
               srcinfo->max_h_samp_factor, 'h');
-          if (info->drop_ptr->comp_info[ci].v_samp_factor *
+          if (tj_dcomp_get(info->drop_ptr, ci)->v_samp_factor *
               srcinfo->max_v_samp_factor !=
-              srcinfo->comp_info[ci].v_samp_factor *
+              tj_dcomp_get(srcinfo, ci)->v_samp_factor *
               info->drop_ptr->max_v_samp_factor)
             ERREXIT6(srcinfo, JERR_BAD_DROP_SAMPLING, ci,
-              info->drop_ptr->comp_info[ci].v_samp_factor,
+              tj_dcomp_get(info->drop_ptr, ci)->v_samp_factor,
               info->drop_ptr->max_v_samp_factor,
-              srcinfo->comp_info[ci].v_samp_factor,
+              tj_dcomp_get(srcinfo, ci)->v_samp_factor,
               srcinfo->max_v_samp_factor, 'v');
         }
       break;
@@ -1936,15 +2383,22 @@ jtransform_request_workspace(j_decompress_ptr srcinfo,
    * so that transform routines need not worry about missing edge blocks.
    */
   if (need_workspace) {
-    coef_arrays = (jvirt_barray_ptr *)
-      (*srcinfo->mem->alloc_small) ((j_common_ptr)srcinfo, JPOOL_IMAGE,
-                sizeof(jvirt_barray_ptr) * info->num_components);
+    coef_arrays = tj_coef_arrays_from_void
+      ((*tj_decompress_mem(srcinfo)->alloc_small)
+         (tj_common_decompress(srcinfo), JPOOL_IMAGE,
+          sizeof(jvirt_barray_ptr) * info->num_components));
+    if (coef_arrays == NULL)
+      J_SAFE_ABORT();
+    J_UNSAFE_BEGIN
+    coef_arrays_view = J_FORGE_BIDI(jvirt_barray_ptr *, coef_arrays,
+                                    (size_t)info->num_components);
+    J_UNSAFE_END;
     width_in_iMCUs = (JDIMENSION)
       jdiv_round_up((long)info->output_width, (long)info->iMCU_sample_width);
     height_in_iMCUs = (JDIMENSION)
       jdiv_round_up((long)info->output_height, (long)info->iMCU_sample_height);
     for (ci = 0; ci < info->num_components; ci++) {
-      compptr = srcinfo->comp_info + ci;
+      compptr = tj_dcomp_get(srcinfo, ci);
       if (info->num_components == 1) {
         /* we're going to force samp factors to 1x1 in this case */
         h_samp_factor = v_samp_factor = 1;
@@ -1957,13 +2411,18 @@ jtransform_request_workspace(j_decompress_ptr srcinfo,
       }
       width_in_blocks = width_in_iMCUs * h_samp_factor;
       height_in_blocks = height_in_iMCUs * v_samp_factor;
-      coef_arrays[ci] = (*srcinfo->mem->request_virt_barray)
-        ((j_common_ptr)srcinfo, JPOOL_IMAGE, FALSE,
+      coef_arrays_view[ci] = (*tj_decompress_mem(srcinfo)->request_virt_barray)
+        (tj_common_decompress(srcinfo), JPOOL_IMAGE, FALSE,
          width_in_blocks, height_in_blocks, (JDIMENSION)v_samp_factor);
     }
+    /* The public transform structure uses a nullable workspace pointer. */
+    J_UNSAFE_BEGIN
     info->workspace_coef_arrays = coef_arrays;
+    J_UNSAFE_END;
   } else
+    J_UNSAFE_BEGIN
     info->workspace_coef_arrays = NULL;
+    J_UNSAFE_END;
 
   return TRUE;
 }
@@ -1992,7 +2451,7 @@ transpose_critical_parameters(j_compress_ptr dstinfo)
 
   /* Transpose sampling factors */
   for (ci = 0; ci < dstinfo->num_components; ci++) {
-    compptr = dstinfo->comp_info + ci;
+    compptr = tj_ccomp_get(dstinfo, ci);
     itemp = compptr->h_samp_factor;
     compptr->h_samp_factor = compptr->v_samp_factor;
     compptr->v_samp_factor = itemp;
@@ -2021,7 +2480,7 @@ transpose_critical_parameters(j_compress_ptr dstinfo)
  */
 
 LOCAL(void)
-adjust_exif_parameters(JOCTET *data, unsigned int length, JDIMENSION new_width,
+adjust_exif_parameters(JOCTET *J_COUNTED_BY(length) data, unsigned int length, JDIMENSION new_width,
                        JDIMENSION new_height)
 {
   boolean is_motorola; /* Flag for byte order */
@@ -2198,27 +2657,27 @@ jtransform_adjust_parameters(j_decompress_ptr srcinfo, j_compress_ptr dstinfo,
           dstinfo->num_components == 3) ||
          (dstinfo->jpeg_color_space == JCS_GRAYSCALE &&
           dstinfo->num_components == 1)) &&
-        srcinfo->comp_info[0].h_samp_factor == srcinfo->max_h_samp_factor &&
-        srcinfo->comp_info[0].v_samp_factor == srcinfo->max_v_samp_factor) {
+        tj_dcomp_get(srcinfo, 0)->h_samp_factor == srcinfo->max_h_samp_factor &&
+        tj_dcomp_get(srcinfo, 0)->v_samp_factor == srcinfo->max_v_samp_factor) {
       /* We use jpeg_set_colorspace to make sure subsidiary settings get fixed
        * properly.  Among other things, it sets the target h_samp_factor &
        * v_samp_factor to 1, which typically won't match the source.
        * We have to preserve the source's quantization table number, however.
        */
-      int sv_quant_tbl_no = dstinfo->comp_info[0].quant_tbl_no;
+      int sv_quant_tbl_no = tj_ccomp_get(dstinfo, 0)->quant_tbl_no;
       jpeg_set_colorspace(dstinfo, JCS_GRAYSCALE);
-      dstinfo->comp_info[0].quant_tbl_no = sv_quant_tbl_no;
+      tj_ccomp_get(dstinfo, 0)->quant_tbl_no = sv_quant_tbl_no;
     } else {
       /* Sorry, can't do it */
-      ERREXIT(dstinfo, JERR_CONVERSION_NOTIMPL);
+      ERREXIT_COMPRESS(dstinfo, JERR_CONVERSION_NOTIMPL);
     }
   } else if (info->num_components == 1) {
     /* For a single-component source, we force the destination sampling factors
      * to 1x1, with or without force_grayscale.  This is useful because some
      * decoders choke on grayscale images with other sampling factors.
      */
-    dstinfo->comp_info[0].h_samp_factor = 1;
-    dstinfo->comp_info[0].v_samp_factor = 1;
+    tj_ccomp_get(dstinfo, 0)->h_samp_factor = 1;
+    tj_ccomp_get(dstinfo, 0)->v_samp_factor = 1;
   }
 
   /* Correct the destination's image dimensions as necessary
@@ -2258,31 +2717,34 @@ jtransform_adjust_parameters(j_decompress_ptr srcinfo, j_compress_ptr dstinfo,
   /* Adjust Exif properties */
   if (srcinfo->marker_list != NULL &&
       srcinfo->marker_list->marker == JPEG_APP0 + 1 &&
-      srcinfo->marker_list->data_length >= 6 &&
-      srcinfo->marker_list->data[0] == 0x45 &&
-      srcinfo->marker_list->data[1] == 0x78 &&
-      srcinfo->marker_list->data[2] == 0x69 &&
-      srcinfo->marker_list->data[3] == 0x66 &&
-      srcinfo->marker_list->data[4] == 0 &&
-      srcinfo->marker_list->data[5] == 0) {
-    /* Suppress output of JFIF marker */
-    dstinfo->write_JFIF_header = FALSE;
-    /* Adjust Exif image parameters */
+      srcinfo->marker_list->data_length >= 6) {
+    TJ_VIEW(JOCTET) exif_view;
+    J_UNSAFE_BEGIN
+    exif_view = J_FORGE_BYTES(JOCTET *, srcinfo->marker_list->data,
+                             srcinfo->marker_list->data_length);
+    J_UNSAFE_END;
+    if (exif_view[0] == 0x45 && exif_view[1] == 0x78 &&
+        exif_view[2] == 0x69 && exif_view[3] == 0x66 &&
+        exif_view[4] == 0 && exif_view[5] == 0) {
+      /* Suppress output of JFIF marker */
+      dstinfo->write_JFIF_header = FALSE;
+      /* Adjust Exif image parameters */
 #if JPEG_LIB_VERSION >= 80
-    if (dstinfo->jpeg_width != srcinfo->image_width ||
-        dstinfo->jpeg_height != srcinfo->image_height)
-      /* Align data segment to start of TIFF structure for parsing */
-      adjust_exif_parameters(srcinfo->marker_list->data + 6,
-                             srcinfo->marker_list->data_length - 6,
-                             dstinfo->jpeg_width, dstinfo->jpeg_height);
+      if (dstinfo->jpeg_width != srcinfo->image_width ||
+          dstinfo->jpeg_height != srcinfo->image_height)
+        /* Align data segment to start of TIFF structure for parsing */
+        adjust_exif_parameters(exif_view + 6,
+                               srcinfo->marker_list->data_length - 6,
+                               dstinfo->jpeg_width, dstinfo->jpeg_height);
 #else
-    if (dstinfo->image_width != srcinfo->image_width ||
-        dstinfo->image_height != srcinfo->image_height)
-      /* Align data segment to start of TIFF structure for parsing */
-      adjust_exif_parameters(srcinfo->marker_list->data + 6,
-                             srcinfo->marker_list->data_length - 6,
-                             dstinfo->image_width, dstinfo->image_height);
+      if (dstinfo->image_width != srcinfo->image_width ||
+          dstinfo->image_height != srcinfo->image_height)
+        /* Align data segment to start of TIFF structure for parsing */
+        adjust_exif_parameters(exif_view + 6,
+                               srcinfo->marker_list->data_length - 6,
+                               dstinfo->image_width, dstinfo->image_height);
 #endif
+    }
   }
 
   /* Return the appropriate output data set */
@@ -2307,6 +2769,12 @@ jtransform_execute_transform(j_decompress_ptr srcinfo, j_compress_ptr dstinfo,
                              jpeg_transform_info *info)
 {
   jvirt_barray_ptr *dst_coef_arrays = info->workspace_coef_arrays;
+
+  /* Workspace is optional for transforms that can use the source arrays.
+   * Match jtransform_adjust_parameters()'s fallback before calling the
+   * transformation helpers, whose destination-array parameters are nonnull. */
+  if (dst_coef_arrays == NULL)
+    dst_coef_arrays = src_coef_arrays;
 
   /* Note: conditions tested here should match those in switch statement
    * in jtransform_request_workspace()
@@ -2511,28 +2979,40 @@ jcopy_markers_execute(j_decompress_ptr srcinfo, j_compress_ptr dstinfo,
       if (marker->marker != JPEG_APP0 + 2)
         continue;
     }
+    if (marker->data == NULL) {
+      static const JOCTET empty_marker_data = 0;
+      if (marker->data_length != 0)
+        J_SAFE_ABORT();
+      jpeg_write_marker(dstinfo, marker->marker, &empty_marker_data, 0);
+      continue;
+    }
+    TJ_VIEW(JOCTET) marker_data;
+    J_UNSAFE_BEGIN
+    marker_data = J_FORGE_BYTES(JOCTET *, marker->data,
+                               marker->data_length);
+    J_UNSAFE_END;
     /* To avoid confusion, we do not output JFIF and Adobe APP14 markers if the
      * encoder library already wrote one.
      */
     if (dstinfo->write_JFIF_header &&
         marker->marker == JPEG_APP0 &&
         marker->data_length >= 5 &&
-        marker->data[0] == 0x4A &&
-        marker->data[1] == 0x46 &&
-        marker->data[2] == 0x49 &&
-        marker->data[3] == 0x46 &&
-        marker->data[4] == 0)
+        marker_data[0] == 0x4A &&
+        marker_data[1] == 0x46 &&
+        marker_data[2] == 0x49 &&
+        marker_data[3] == 0x46 &&
+        marker_data[4] == 0)
       continue;                 /* reject duplicate JFIF */
     if (dstinfo->write_Adobe_marker &&
         marker->marker == JPEG_APP0 + 14 &&
         marker->data_length >= 5 &&
-        marker->data[0] == 0x41 &&
-        marker->data[1] == 0x64 &&
-        marker->data[2] == 0x6F &&
-        marker->data[3] == 0x62 &&
-        marker->data[4] == 0x65)
+        marker_data[0] == 0x41 &&
+        marker_data[1] == 0x64 &&
+        marker_data[2] == 0x6F &&
+        marker_data[3] == 0x62 &&
+        marker_data[4] == 0x65)
       continue;                 /* reject duplicate Adobe */
     jpeg_write_marker(dstinfo, marker->marker,
-                      marker->data, marker->data_length);
+                      marker_data, marker->data_length);
   }
 }

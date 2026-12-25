@@ -104,12 +104,216 @@ typedef struct {
   unsigned int length_limit_APPn[16];
 
   /* Status of COM/APPn marker saving */
-  jpeg_saved_marker_ptr cur_marker;     /* NULL if not processing a marker */
+  jpeg_saved_marker_ptr J_NULLABLE cur_marker; /* NULL if not processing a marker */
   unsigned int bytes_read;              /* data bytes read so far in marker */
   /* Note: cur_marker is not linked into marker_list until it's all read. */
 } my_marker_reader;
 
 typedef my_marker_reader *my_marker_ptr;
+
+
+#ifdef __SAFE_C__
+#define JD_INPUT_VIEW const JOCTET * __bidi_indexable
+#define JD_COMPONENT_VIEW jpeg_component_info * __bidi_indexable
+#define JD_DATA_VIEW JOCTET * __bidi_indexable
+#else
+#define JD_INPUT_VIEW const JOCTET *
+#define JD_COMPONENT_VIEW jpeg_component_info *
+#define JD_DATA_VIEW JOCTET *
+#endif
+
+/* The common record is the ABI prefix of jpeg_decompress_struct. */
+J_UNSAFE static INLINE j_common_ptr
+jdmarker_common(j_decompress_ptr cinfo)
+{
+  return (j_common_ptr)cinfo;
+}
+
+J_UNSAFE static INLINE my_marker_ptr
+jdmarker_private_from_pub(struct jpeg_marker_reader *p)
+{
+  /* marker points to the public prefix of my_marker_reader. */
+  return (my_marker_ptr)p;
+}
+
+J_UNSAFE static INLINE struct jpeg_marker_reader *
+jdmarker_pub_from_private(my_marker_ptr p)
+{
+  /* Convert the public prefix back to the private allocation type. */
+  return (struct jpeg_marker_reader *)p;
+}
+
+J_UNSAFE static INLINE my_marker_ptr
+jdmarker_private_from_void(void *p)
+{
+  /* alloc_small returned one my_marker_reader object. */
+  return (my_marker_ptr)p;
+}
+
+J_UNSAFE static INLINE jpeg_saved_marker_ptr
+jdmarker_saved_from_void(void *p)
+{
+  /* alloc_large returned one marker header and its data area. */
+  return (jpeg_saved_marker_ptr)p;
+}
+
+J_UNSAFE static INLINE JOCTET *
+jdmarker_marker_data(jpeg_saved_marker_ptr p, size_t count)
+{
+  /* alloc_large placed the byte area immediately after this header. */
+#ifdef __SAFE_C__
+  JOCTET * __bidi_indexable bytes;
+
+  bytes = J_FORGE_BYTES(JOCTET *, p, sizeof(struct jpeg_marker_struct) + count);
+  return J_FORGE_SINGLE(JOCTET *, bytes + sizeof(struct jpeg_marker_struct));
+#else
+  (void)count;
+  return (JOCTET *)(p + 1);
+#endif
+}
+
+/* Forge the saved marker's remaining byte range, including the resume offset.
+ * The allocation contract supplies offset + count bytes from the data area.
+ */
+J_UNSAFE static INLINE JD_DATA_VIEW
+jdmarker_marker_data_view(JOCTET *p, size_t offset, size_t count)
+{
+#ifdef __SAFE_C__
+  JOCTET * __bidi_indexable view;
+
+  view = J_FORGE_BYTES(JOCTET *, p, offset + count);
+  return view + offset;
+#else
+  (void)offset;
+  (void)count;
+  return p;
+#endif
+}
+
+J_UNSAFE static INLINE jpeg_component_info *
+jdmarker_component_from_void(void *p)
+{
+  /* alloc_small returned one component array. */
+  return (jpeg_component_info *)p;
+}
+
+static INLINE struct jpeg_source_mgr *
+jdmarker_source(j_decompress_ptr cinfo)
+{
+  struct jpeg_source_mgr *src = cinfo->src;
+  if (src == NULL)
+    J_SAFE_ABORT();
+  return src;
+}
+
+static INLINE struct jpeg_memory_mgr *
+jdmarker_mem(j_decompress_ptr cinfo)
+{
+  struct jpeg_memory_mgr *mem = cinfo->mem;
+  if (mem == NULL)
+    J_SAFE_ABORT();
+  return mem;
+}
+
+/* The component array is allocated for num_components elements.  Keep the
+ * public pointer unchanged and forge a bounded cursor for parser iteration.
+ */
+J_UNSAFE static INLINE JD_COMPONENT_VIEW
+jdmarker_component_view(jpeg_component_info *p, size_t count)
+{
+  if (p == NULL)
+    J_SAFE_ABORT();
+  return J_FORGE_BIDI(jpeg_component_info *, p, count);
+}
+
+/* Forge the source manager's pointer/count pair once for each parser call.
+ * A null cursor is valid only for an empty buffer; the static byte gives the
+ * empty view a non-null base without changing the public cursor contract.
+ */
+J_UNSAFE static INLINE JD_INPUT_VIEW
+jdmarker_input_view(const JOCTET *p, size_t count)
+{
+  static const JOCTET empty = 0;
+
+  if (p == NULL) {
+    if (count != 0)
+      J_SAFE_ABORT();
+    p = &empty;
+  }
+  return J_FORGE_BYTES(const JOCTET *, p, count);
+}
+
+/* The public source manager stores a plain cursor.  Convert the bounded view
+ * back to a single cursor only at the suspension/restart boundary.
+ */
+J_UNSAFE static INLINE const JOCTET *
+jdmarker_input_cursor(JD_INPUT_VIEW p)
+{
+  return J_FORGE_SINGLE(const JOCTET *, p);
+}
+
+#undef ERREXIT
+#define ERREXIT(cinfo, code) \
+  ((cinfo)->err->msg_code = (code), \
+   (*(cinfo)->err->error_exit) (jdmarker_common(cinfo)))
+#undef ERREXIT1
+#define ERREXIT1(cinfo, code, p1) \
+  ((cinfo)->err->msg_code = (code), \
+   (cinfo)->err->msg_parm.i[0] = (p1), \
+   (*(cinfo)->err->error_exit) (jdmarker_common(cinfo)))
+#undef ERREXIT2
+#define ERREXIT2(cinfo, code, p1, p2) \
+  ((cinfo)->err->msg_code = (code), \
+   (cinfo)->err->msg_parm.i[0] = (p1), \
+   (cinfo)->err->msg_parm.i[1] = (p2), \
+   (*(cinfo)->err->error_exit) (jdmarker_common(cinfo)))
+#undef WARNMS2
+#define WARNMS2(cinfo, code, p1, p2) \
+  ((cinfo)->err->msg_code = (code), \
+   (cinfo)->err->msg_parm.i[0] = (p1), \
+   (cinfo)->err->msg_parm.i[1] = (p2), \
+   (*(cinfo)->err->emit_message) (jdmarker_common(cinfo), -1))
+#undef TRACEMS
+#define TRACEMS(cinfo, lvl, code) \
+  ((cinfo)->err->msg_code = (code), \
+   (*(cinfo)->err->emit_message) (jdmarker_common(cinfo), (lvl)))
+#undef TRACEMS1
+#define TRACEMS1(cinfo, lvl, code, p1) \
+  ((cinfo)->err->msg_code = (code), \
+   (cinfo)->err->msg_parm.i[0] = (p1), \
+   (*(cinfo)->err->emit_message) (jdmarker_common(cinfo), (lvl)))
+#undef TRACEMS2
+#define TRACEMS2(cinfo, lvl, code, p1, p2) \
+  ((cinfo)->err->msg_code = (code), \
+   (cinfo)->err->msg_parm.i[0] = (p1), \
+   (cinfo)->err->msg_parm.i[1] = (p2), \
+   (*(cinfo)->err->emit_message) (jdmarker_common(cinfo), (lvl)))
+#undef TRACEMS3
+#define TRACEMS3(cinfo, lvl, code, p1, p2, p3) \
+  MAKESTMT(int *_mp = (cinfo)->err->msg_parm.i; \
+           _mp[0] = (p1);  _mp[1] = (p2);  _mp[2] = (p3); \
+           (cinfo)->err->msg_code = (code); \
+           (*(cinfo)->err->emit_message) (jdmarker_common(cinfo), (lvl)); )
+#undef TRACEMS4
+#define TRACEMS4(cinfo, lvl, code, p1, p2, p3, p4) \
+  MAKESTMT(int *_mp = (cinfo)->err->msg_parm.i; \
+           _mp[0] = (p1);  _mp[1] = (p2);  _mp[2] = (p3); _mp[3] = (p4); \
+           (cinfo)->err->msg_code = (code); \
+           (*(cinfo)->err->emit_message) (jdmarker_common(cinfo), (lvl)); )
+#undef TRACEMS5
+#define TRACEMS5(cinfo, lvl, code, p1, p2, p3, p4, p5) \
+  MAKESTMT(int *_mp = (cinfo)->err->msg_parm.i; \
+           _mp[0] = (p1);  _mp[1] = (p2);  _mp[2] = (p3); \
+           _mp[3] = (p4);  _mp[4] = (p5); \
+           (cinfo)->err->msg_code = (code); \
+           (*(cinfo)->err->emit_message) (jdmarker_common(cinfo), (lvl)); )
+#undef TRACEMS8
+#define TRACEMS8(cinfo, lvl, code, p1, p2, p3, p4, p5, p6, p7, p8) \
+  MAKESTMT(int *_mp = (cinfo)->err->msg_parm.i; \
+           _mp[0] = (p1);  _mp[1] = (p2);  _mp[2] = (p3); _mp[3] = (p4); \
+           _mp[4] = (p5);  _mp[5] = (p6);  _mp[6] = (p7); _mp[7] = (p8); \
+           (cinfo)->err->msg_code = (code); \
+           (*(cinfo)->err->emit_message) (jdmarker_common(cinfo), (lvl)); )
 
 
 /*
@@ -122,18 +326,20 @@ typedef my_marker_reader *my_marker_ptr;
 
 /* Declare and initialize local copies of input pointer/count */
 #define INPUT_VARS(cinfo) \
-  struct jpeg_source_mgr *datasrc = (cinfo)->src; \
-  const JOCTET *next_input_byte = datasrc->next_input_byte; \
+  struct jpeg_source_mgr *datasrc = jdmarker_source(cinfo); \
+  JD_INPUT_VIEW next_input_byte = \
+    jdmarker_input_view(datasrc->next_input_byte, datasrc->bytes_in_buffer); \
   size_t bytes_in_buffer = datasrc->bytes_in_buffer
 
 /* Unload the local copies --- do this only at a restart boundary */
 #define INPUT_SYNC(cinfo) \
-  ( datasrc->next_input_byte = next_input_byte, \
+  ( datasrc->next_input_byte = jdmarker_input_cursor(next_input_byte), \
     datasrc->bytes_in_buffer = bytes_in_buffer )
 
 /* Reload the local copies --- used only in MAKE_BYTE_AVAIL */
 #define INPUT_RELOAD(cinfo) \
-  ( next_input_byte = datasrc->next_input_byte, \
+  ( next_input_byte = \
+      jdmarker_input_view(datasrc->next_input_byte, datasrc->bytes_in_buffer), \
     bytes_in_buffer = datasrc->bytes_in_buffer )
 
 /* Internal macro for INPUT_BYTE and INPUT_2BYTES: make a byte available.
@@ -246,6 +452,7 @@ get_sof(j_decompress_ptr cinfo, boolean is_prog, boolean is_lossless,
   JLONG length;
   int c, ci;
   jpeg_component_info *compptr;
+  JD_COMPONENT_VIEW comp_info_view;
   INPUT_VARS(cinfo);
 
   if (cinfo->marker->saw_SOF)
@@ -280,11 +487,13 @@ get_sof(j_decompress_ptr cinfo, boolean is_prog, boolean is_lossless,
     ERREXIT(cinfo, JERR_BAD_LENGTH);
 
   if (cinfo->comp_info == NULL) /* do only once, even if suspend */
-    cinfo->comp_info = (jpeg_component_info *)(*cinfo->mem->alloc_small)
-                        ((j_common_ptr)cinfo, JPOOL_IMAGE,
-                         cinfo->num_components * sizeof(jpeg_component_info));
+    cinfo->comp_info = jdmarker_component_from_void(
+      (*jdmarker_mem(cinfo)->alloc_small)(jdmarker_common(cinfo), JPOOL_IMAGE,
+        cinfo->num_components * sizeof(jpeg_component_info)));
+  comp_info_view = jdmarker_component_view(cinfo->comp_info,
+                                            cinfo->num_components);
 
-  for (ci = 0, compptr = cinfo->comp_info; ci < cinfo->num_components;
+  for (ci = 0, compptr = comp_info_view; ci < cinfo->num_components;
        ci++, compptr++) {
     compptr->component_index = ci;
     INPUT_BYTE(cinfo, compptr->component_id, return FALSE);
@@ -312,6 +521,7 @@ get_sos(j_decompress_ptr cinfo)
   JLONG length;
   int i, ci, n, c, cc, pi;
   jpeg_component_info *compptr;
+  JD_COMPONENT_VIEW comp_info_view;
   INPUT_VARS(cinfo);
 
   if (!cinfo->marker->saw_SOF)
@@ -333,11 +543,13 @@ get_sos(j_decompress_ptr cinfo)
   for (i = 0; i < MAX_COMPS_IN_SCAN; i++)
     cinfo->cur_comp_info[i] = NULL;
 
+  comp_info_view = jdmarker_component_view(cinfo->comp_info,
+                                            cinfo->num_components);
   for (i = 0; i < n; i++) {
     INPUT_BYTE(cinfo, cc, return FALSE);
     INPUT_BYTE(cinfo, c, return FALSE);
 
-    for (ci = 0, compptr = cinfo->comp_info;
+    for (ci = 0, compptr = comp_info_view;
          ci < cinfo->num_components && ci < MAX_COMPS_IN_SCAN;
          ci++, compptr++) {
       if (cc == compptr->component_id && !cinfo->cur_comp_info[ci])
@@ -494,7 +706,7 @@ get_dht(j_decompress_ptr cinfo)
     }
 
     if (*htblptr == NULL)
-      *htblptr = jpeg_alloc_huff_table((j_common_ptr)cinfo);
+      *htblptr = jpeg_alloc_huff_table(jdmarker_common(cinfo));
 
     memcpy((*htblptr)->bits, bits, sizeof((*htblptr)->bits));
     memcpy((*htblptr)->huffval, huffval, sizeof((*htblptr)->huffval));
@@ -516,7 +728,17 @@ get_dqt(j_decompress_ptr cinfo)
   int n, i, prec;
   unsigned int tmp;
   JQUANT_TBL *quant_ptr;
+#ifdef __SAFE_C__
+  const int * __bidi_indexable natural_order;
+#else
+  const int *natural_order;
+#endif
   INPUT_VARS(cinfo);
+
+  J_UNSAFE_BEGIN
+  /* DQT uses the first DCTSIZE2 entries of the global zigzag table. */
+  natural_order = J_FORGE_BIDI(const int *, jpeg_natural_order, DCTSIZE2);
+  J_UNSAFE_END;
 
   INPUT_2BYTES(cinfo, length, return FALSE);
   length -= 2;
@@ -532,8 +754,10 @@ get_dqt(j_decompress_ptr cinfo)
       ERREXIT1(cinfo, JERR_DQT_INDEX, n);
 
     if (cinfo->quant_tbl_ptrs[n] == NULL)
-      cinfo->quant_tbl_ptrs[n] = jpeg_alloc_quant_table((j_common_ptr)cinfo);
+      cinfo->quant_tbl_ptrs[n] = jpeg_alloc_quant_table(jdmarker_common(cinfo));
     quant_ptr = cinfo->quant_tbl_ptrs[n];
+    if (quant_ptr == NULL)
+      J_SAFE_ABORT();
 
     for (i = 0; i < DCTSIZE2; i++) {
       if (prec)
@@ -541,7 +765,7 @@ get_dqt(j_decompress_ptr cinfo)
       else
         INPUT_BYTE(cinfo, tmp, return FALSE);
       /* We convert the zigzag-order table to natural array order. */
-      quant_ptr->quantval[jpeg_natural_order[i]] = (UINT16)tmp;
+      quant_ptr->quantval[natural_order[i]] = (UINT16)tmp;
     }
 
     if (cinfo->err->trace_level >= 2) {
@@ -603,7 +827,9 @@ get_dri(j_decompress_ptr cinfo)
 
 
 LOCAL(void)
-examine_app0(j_decompress_ptr cinfo, JOCTET *data, unsigned int datalen,
+examine_app0(j_decompress_ptr cinfo,
+             JOCTET *J_COUNTED_BY(datalen) data,
+             unsigned int datalen,
              JLONG remaining)
 /* Examine first few bytes from an APP0.
  * Take appropriate action if it is a JFIF marker.
@@ -676,7 +902,9 @@ examine_app0(j_decompress_ptr cinfo, JOCTET *data, unsigned int datalen,
 
 
 LOCAL(void)
-examine_app14(j_decompress_ptr cinfo, JOCTET *data, unsigned int datalen,
+examine_app14(j_decompress_ptr cinfo,
+              JOCTET *J_COUNTED_BY(datalen) data,
+              unsigned int datalen,
               JLONG remaining)
 /* Examine first few bytes from an APP14.
  * Take appropriate action if it is an Adobe marker.
@@ -746,7 +974,7 @@ get_interesting_appn(j_decompress_ptr cinfo)
   /* skip any remaining data -- could be lots */
   INPUT_SYNC(cinfo);
   if (length > 0)
-    (*cinfo->src->skip_input_data) (cinfo, (long)length);
+    (*jdmarker_source(cinfo)->skip_input_data) (cinfo, (long)length);
 
   return TRUE;
 }
@@ -758,10 +986,11 @@ METHODDEF(boolean)
 save_marker(j_decompress_ptr cinfo)
 /* Save an APPn or COM marker into the marker list */
 {
-  my_marker_ptr marker = (my_marker_ptr)cinfo->marker;
+  my_marker_ptr marker = jdmarker_private_from_pub(cinfo->marker);
   jpeg_saved_marker_ptr cur_marker = marker->cur_marker;
   unsigned int bytes_read, data_length;
-  JOCTET *data;
+  JOCTET empty = 0;
+  JD_DATA_VIEW data;
   JLONG length = 0;
   INPUT_VARS(cinfo);
 
@@ -779,15 +1008,16 @@ save_marker(j_decompress_ptr cinfo)
       if ((unsigned int)length < limit)
         limit = (unsigned int)length;
       /* allocate and initialize the marker item */
-      cur_marker = (jpeg_saved_marker_ptr)
-        (*cinfo->mem->alloc_large) ((j_common_ptr)cinfo, JPOOL_IMAGE,
-                                    sizeof(struct jpeg_marker_struct) + limit);
+      cur_marker = jdmarker_saved_from_void(
+        (*jdmarker_mem(cinfo)->alloc_large)(jdmarker_common(cinfo), JPOOL_IMAGE,
+          sizeof(struct jpeg_marker_struct) + limit));
       cur_marker->next = NULL;
       cur_marker->marker = (UINT8)cinfo->unread_marker;
       cur_marker->original_length = (unsigned int)length;
       cur_marker->data_length = limit;
       /* data area is just beyond the jpeg_marker_struct */
-      data = cur_marker->data = (JOCTET *)(cur_marker + 1);
+      cur_marker->data = jdmarker_marker_data(cur_marker, limit);
+      data = jdmarker_marker_data_view(cur_marker->data, 0, limit);
       marker->cur_marker = cur_marker;
       marker->bytes_read = 0;
       bytes_read = 0;
@@ -795,13 +1025,14 @@ save_marker(j_decompress_ptr cinfo)
     } else {
       /* deal with bogus length word */
       bytes_read = data_length = 0;
-      data = NULL;
+      data = jdmarker_marker_data_view(&empty, 0, 0);
     }
   } else {
     /* resume reading a marker */
     bytes_read = marker->bytes_read;
     data_length = cur_marker->data_length;
-    data = cur_marker->data + bytes_read;
+    data = jdmarker_marker_data_view(cur_marker->data, bytes_read,
+                                     data_length - bytes_read);
   }
 
   while (bytes_read < data_length) {
@@ -827,7 +1058,7 @@ save_marker(j_decompress_ptr cinfo)
       cinfo->master->marker_list_end = cur_marker;
     }
     /* Reset pointer & calc remaining data length */
-    data = cur_marker->data;
+    data = jdmarker_marker_data_view(cur_marker->data, 0, data_length);
     length = cur_marker->original_length - data_length;
   }
   /* Reset to initial state for next marker */
@@ -850,7 +1081,7 @@ save_marker(j_decompress_ptr cinfo)
   /* skip any remaining data -- could be lots */
   INPUT_SYNC(cinfo);            /* do before skip_input_data */
   if (length > 0)
-    (*cinfo->src->skip_input_data) (cinfo, (long)length);
+    (*jdmarker_source(cinfo)->skip_input_data) (cinfo, (long)length);
 
   return TRUE;
 }
@@ -872,7 +1103,7 @@ skip_variable(j_decompress_ptr cinfo)
 
   INPUT_SYNC(cinfo);            /* do before skip_input_data */
   if (length > 0)
-    (*cinfo->src->skip_input_data) (cinfo, (long)length);
+    (*jdmarker_source(cinfo)->skip_input_data) (cinfo, (long)length);
 
   return TRUE;
 }
@@ -1080,13 +1311,13 @@ read_markers(j_decompress_ptr cinfo)
     case M_APP13:
     case M_APP14:
     case M_APP15:
-      if (!(*((my_marker_ptr)cinfo->marker)->process_APPn[
+      if (!(*(jdmarker_private_from_pub(cinfo->marker))->process_APPn[
                cinfo->unread_marker - (int)M_APP0]) (cinfo))
         return JPEG_SUSPENDED;
       break;
 
     case M_COM:
-      if (!(*((my_marker_ptr)cinfo->marker)->process_COM) (cinfo))
+      if (!(*(jdmarker_private_from_pub(cinfo->marker))->process_COM) (cinfo))
         return JPEG_SUSPENDED;
       break;
 
@@ -1152,7 +1383,7 @@ read_restart_marker(j_decompress_ptr cinfo)
   } else {
     /* Uh-oh, the restart markers have been messed up. */
     /* Let the data source manager determine how to resync. */
-    if (!(*cinfo->src->resync_to_restart) (cinfo,
+    if (!(*jdmarker_source(cinfo)->resync_to_restart) (cinfo,
                                            cinfo->marker->next_restart_num))
       return FALSE;
   }
@@ -1266,7 +1497,7 @@ jpeg_resync_to_restart(j_decompress_ptr cinfo, int desired)
 METHODDEF(void)
 reset_marker_reader(j_decompress_ptr cinfo)
 {
-  my_marker_ptr marker = (my_marker_ptr)cinfo->marker;
+  my_marker_ptr marker = jdmarker_private_from_pub(cinfo->marker);
 
   cinfo->comp_info = NULL;              /* until allocated by get_sof */
   cinfo->input_scan_number = 0;         /* no SOS seen yet */
@@ -1290,10 +1521,10 @@ jinit_marker_reader(j_decompress_ptr cinfo)
   int i;
 
   /* Create subobject in permanent pool */
-  marker = (my_marker_ptr)
-    (*cinfo->mem->alloc_small) ((j_common_ptr)cinfo, JPOOL_PERMANENT,
-                                sizeof(my_marker_reader));
-  cinfo->marker = (struct jpeg_marker_reader *)marker;
+  marker = jdmarker_private_from_void(
+    (*jdmarker_mem(cinfo)->alloc_small)(jdmarker_common(cinfo), JPOOL_PERMANENT,
+      sizeof(my_marker_reader)));
+  cinfo->marker = jdmarker_pub_from_private(marker);
   /* Initialize public method pointers */
   marker->pub.reset_marker_reader = reset_marker_reader;
   marker->pub.read_markers = read_markers;
@@ -1325,14 +1556,14 @@ GLOBAL(void)
 jpeg_save_markers(j_decompress_ptr cinfo, int marker_code,
                   unsigned int length_limit)
 {
-  my_marker_ptr marker = (my_marker_ptr)cinfo->marker;
+  my_marker_ptr marker = jdmarker_private_from_pub(cinfo->marker);
   long maxlength;
   jpeg_marker_parser_method processor;
 
   /* Length limit mustn't be larger than what we can allocate
    * (should only be a concern in a 16-bit environment).
    */
-  maxlength = cinfo->mem->max_alloc_chunk - sizeof(struct jpeg_marker_struct);
+  maxlength = jdmarker_mem(cinfo)->max_alloc_chunk - sizeof(struct jpeg_marker_struct);
   if (((long)length_limit) > maxlength)
     length_limit = (unsigned int)maxlength;
 
@@ -1374,7 +1605,7 @@ GLOBAL(void)
 jpeg_set_marker_processor(j_decompress_ptr cinfo, int marker_code,
                           jpeg_marker_parser_method routine)
 {
-  my_marker_ptr marker = (my_marker_ptr)cinfo->marker;
+  my_marker_ptr marker = jdmarker_private_from_pub(cinfo->marker);
 
   if (marker_code == (int)M_COM)
     marker->process_COM = routine;

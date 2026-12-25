@@ -50,24 +50,27 @@
  * buffer allocated by the calling program.
  */
 
-HIDDEN void
+HIDDEN J_SIMD_UNSAFE void
 jsimd_ycc_rgb_convert_neon(JDIMENSION output_width, JSAMPIMAGE input_buf,
                            JDIMENSION input_row, JSAMPARRAY output_buf,
                            int num_rows)
 {
-  JSAMPROW outptr;
+  /* Three input planes and one output row are supplied for each iteration. */
+  jsimd_image input = (jsimd_image)(void *)input_buf;
+  jsimd_rows output = (jsimd_rows)(void *)output_buf;
+  jsimd_row outptr;
   /* Pointers to Y, Cb, and Cr data */
-  JSAMPROW inptr0, inptr1, inptr2;
+  jsimd_row inptr0, inptr1, inptr2;
 
   const int16x4_t consts = vld1_s16(jsimd_ycc_rgb_convert_neon_consts);
   const int16x8_t neg_128 = vdupq_n_s16(-128);
 
   while (--num_rows >= 0) {
-    inptr0 = input_buf[0][input_row];
-    inptr1 = input_buf[1][input_row];
-    inptr2 = input_buf[2][input_row];
+    inptr0 = input[0][input_row];
+    inptr1 = input[1][input_row];
+    inptr2 = input[2][input_row];
     input_row++;
-    outptr = *output_buf++;
+    outptr = *output++;
     int cols_remaining = output_width;
     for (; cols_remaining >= 16; cols_remaining -= 16) {
       uint8x16_t y  = vld1q_u8(inptr0);

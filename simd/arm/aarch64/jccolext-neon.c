@@ -44,15 +44,20 @@
  * rounds up or down the result via integer truncation.
  */
 
-HIDDEN void
+HIDDEN J_SIMD_UNSAFE void
 jsimd_rgb_ycc_convert_neon(JDIMENSION image_width, JSAMPARRAY input_buf,
                            JSAMPIMAGE output_buf, JDIMENSION output_row,
                            int num_rows)
 {
+  /* The public SIMD ABI uses plain pointer typedefs.  Keep those declarations
+   * unchanged and trust only these local cursors; image_width and the three
+   * output planes bound every row access in this kernel. */
+  jsimd_rows input = (jsimd_rows)(void *)input_buf;
+  jsimd_image output = (jsimd_image)(void *)output_buf;
   /* Pointer to RGB(X/A) input data */
-  JSAMPROW inptr;
+  jsimd_row inptr;
   /* Pointers to Y, Cb, and Cr output data */
-  JSAMPROW outptr0, outptr1, outptr2;
+  jsimd_row outptr0, outptr1, outptr2;
   /* Allocate temporary buffer for final (image_width % 16) pixels in row. */
   ALIGN(16) uint8_t tmp_buf[16 * RGB_PIXELSIZE];
 
@@ -61,10 +66,10 @@ jsimd_rgb_ycc_convert_neon(JDIMENSION image_width, JSAMPARRAY input_buf,
   const uint32x4_t scaled_128_5 = vdupq_n_u32((128 << 16) + 32767);
 
   while (--num_rows >= 0) {
-    inptr = *input_buf++;
-    outptr0 = output_buf[0][output_row];
-    outptr1 = output_buf[1][output_row];
-    outptr2 = output_buf[2][output_row];
+    inptr = *input++;
+    outptr0 = output[0][output_row];
+    outptr1 = output[1][output_row];
+    outptr2 = output[2][output_row];
     output_row++;
 
     int cols_remaining = image_width;
@@ -166,7 +171,10 @@ jsimd_rgb_ycc_convert_neon(JDIMENSION image_width, JSAMPARRAY input_buf,
        * (image_width % 16) columns of data are first memcopied to a temporary
        * buffer large enough to accommodate the vector load.
        */
-      memcpy(tmp_buf, inptr, cols_remaining * RGB_PIXELSIZE);
+      memcpy(tmp_buf,
+             J_FORGE_BYTES(const void *, inptr,
+                           cols_remaining * RGB_PIXELSIZE),
+             cols_remaining * RGB_PIXELSIZE);
       inptr = tmp_buf;
 
 #if RGB_PIXELSIZE == 4
@@ -258,7 +266,10 @@ jsimd_rgb_ycc_convert_neon(JDIMENSION image_width, JSAMPARRAY input_buf,
        * (image_width % 8) columns of data are first memcopied to a temporary
        * buffer large enough to accommodate the vector load.
        */
-      memcpy(tmp_buf, inptr, cols_remaining * RGB_PIXELSIZE);
+      memcpy(tmp_buf,
+             J_FORGE_BYTES(const void *, inptr,
+                           cols_remaining * RGB_PIXELSIZE),
+             cols_remaining * RGB_PIXELSIZE);
       inptr = tmp_buf;
 
 #if RGB_PIXELSIZE == 4

@@ -26,6 +26,36 @@
 #include "tjutil.h"
 #endif
 
+/* The common record and the private master record are ABI-compatible
+ * extensions of their public counterparts.  Isolate those intentional casts. */
+J_UNSAFE static INLINE j_common_ptr
+jcmaster_common(j_compress_ptr cinfo)
+{
+  return (j_common_ptr)cinfo;
+}
+
+J_UNSAFE static INLINE my_master_ptr
+jcmaster_master(struct jpeg_comp_master *p)
+{
+  return (my_master_ptr)p;
+}
+
+#undef ERREXIT
+#define ERREXIT(cinfo, code) \
+  ((cinfo)->err->msg_code = (code), \
+   (*(cinfo)->err->error_exit) (jcmaster_common(cinfo)))
+#undef ERREXIT1
+#define ERREXIT1(cinfo, code, p1) \
+  ((cinfo)->err->msg_code = (code), \
+   (cinfo)->err->msg_parm.i[0] = (p1), \
+   (*(cinfo)->err->error_exit) (jcmaster_common(cinfo)))
+#undef ERREXIT2
+#define ERREXIT2(cinfo, code, p1, p2) \
+  ((cinfo)->err->msg_code = (code), \
+   (cinfo)->err->msg_parm.i[0] = (p1), \
+   (cinfo)->err->msg_parm.i[1] = (p2), \
+   (*(cinfo)->err->error_exit) (jcmaster_common(cinfo)))
+
 
 /*
  * Support routines that do various essential calculations.
@@ -57,6 +87,8 @@ LOCAL(boolean)
 using_std_huff_tables(j_compress_ptr cinfo)
 {
   int i;
+  JHUFF_TBL *J_NULLABLE dc0, *J_NULLABLE ac0;
+  JHUFF_TBL *J_NULLABLE dc1, *J_NULLABLE ac1;
 
   static const UINT8 bits_dc_luminance[17] = {
     /* 0-base */ 0, 0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0
@@ -126,10 +158,11 @@ using_std_huff_tables(j_compress_ptr cinfo)
     0xf9, 0xfa
   };
 
-  if (cinfo->dc_huff_tbl_ptrs[0] == NULL ||
-      cinfo->ac_huff_tbl_ptrs[0] == NULL ||
-      cinfo->dc_huff_tbl_ptrs[1] == NULL ||
-      cinfo->ac_huff_tbl_ptrs[1] == NULL)
+  dc0 = cinfo->dc_huff_tbl_ptrs[0];
+  ac0 = cinfo->ac_huff_tbl_ptrs[0];
+  dc1 = cinfo->dc_huff_tbl_ptrs[1];
+  ac1 = cinfo->ac_huff_tbl_ptrs[1];
+  if (dc0 == NULL || ac0 == NULL || dc1 == NULL || ac1 == NULL)
     return FALSE;
 
   for (i = 2; i < NUM_HUFF_TBLS; i++) {
@@ -138,21 +171,21 @@ using_std_huff_tables(j_compress_ptr cinfo)
       return FALSE;
   }
 
-  if (memcmp(cinfo->dc_huff_tbl_ptrs[0]->bits, bits_dc_luminance,
+  if (memcmp(dc0->bits, bits_dc_luminance,
              sizeof(bits_dc_luminance)) ||
-      memcmp(cinfo->dc_huff_tbl_ptrs[0]->huffval, val_dc_luminance,
+      memcmp(dc0->huffval, val_dc_luminance,
              sizeof(val_dc_luminance)) ||
-      memcmp(cinfo->ac_huff_tbl_ptrs[0]->bits, bits_ac_luminance,
+      memcmp(ac0->bits, bits_ac_luminance,
              sizeof(bits_ac_luminance)) ||
-      memcmp(cinfo->ac_huff_tbl_ptrs[0]->huffval, val_ac_luminance,
+      memcmp(ac0->huffval, val_ac_luminance,
              sizeof(val_ac_luminance)) ||
-      memcmp(cinfo->dc_huff_tbl_ptrs[1]->bits, bits_dc_chrominance,
+      memcmp(dc1->bits, bits_dc_chrominance,
              sizeof(bits_dc_chrominance)) ||
-      memcmp(cinfo->dc_huff_tbl_ptrs[1]->huffval, val_dc_chrominance,
+      memcmp(dc1->huffval, val_dc_chrominance,
              sizeof(val_dc_chrominance)) ||
-      memcmp(cinfo->ac_huff_tbl_ptrs[1]->bits, bits_ac_chrominance,
+      memcmp(ac1->bits, bits_ac_chrominance,
              sizeof(bits_ac_chrominance)) ||
-      memcmp(cinfo->ac_huff_tbl_ptrs[1]->huffval, val_ac_chrominance,
+      memcmp(ac1->huffval, val_ac_chrominance,
              sizeof(val_ac_chrominance)))
     return FALSE;
 
@@ -166,9 +199,16 @@ initial_setup(j_compress_ptr cinfo, boolean transcode_only)
 {
   int ci;
   jpeg_component_info *compptr;
+#ifdef __SAFE_C__
+  jpeg_component_info * __bidi_indexable comps;
+#else
+  jpeg_component_info *comps;
+#endif
   long samplesperrow;
   JDIMENSION jd_samplesperrow;
   int data_unit = cinfo->master->lossless ? 1 : DCTSIZE;
+
+  (void)transcode_only;
 
 #if JPEG_LIB_VERSION >= 70
 #if JPEG_LIB_VERSION >= 80
@@ -211,12 +251,19 @@ initial_setup(j_compress_ptr cinfo, boolean transcode_only)
   if (cinfo->num_components > MAX_COMPONENTS)
     ERREXIT2(cinfo, JERR_COMPONENT_COUNT, cinfo->num_components,
              MAX_COMPONENTS);
+  if (cinfo->comp_info == NULL)
+    J_SAFE_ABORT();
+  /* comp_info contains num_components elements by the public API contract. */
+  J_UNSAFE_BEGIN
+  comps = J_FORGE_BIDI(jpeg_component_info *, cinfo->comp_info,
+                       (size_t)cinfo->num_components);
+  J_UNSAFE_END;
 
   /* Compute maximum sampling factors; check factor validity */
   cinfo->max_h_samp_factor = 1;
   cinfo->max_v_samp_factor = 1;
-  for (ci = 0, compptr = cinfo->comp_info; ci < cinfo->num_components;
-       ci++, compptr++) {
+  for (ci = 0; ci < cinfo->num_components; ci++) {
+    compptr = &comps[ci];
     if (compptr->h_samp_factor <= 0 ||
         compptr->h_samp_factor > MAX_SAMP_FACTOR ||
         compptr->v_samp_factor <= 0 ||
@@ -229,8 +276,8 @@ initial_setup(j_compress_ptr cinfo, boolean transcode_only)
   }
 
   /* Compute dimensions of components */
-  for (ci = 0, compptr = cinfo->comp_info; ci < cinfo->num_components;
-       ci++, compptr++) {
+  for (ci = 0; ci < cinfo->num_components; ci++) {
+    compptr = &comps[ci];
     /* Fill in the correct component_index value; don't rely on application */
     compptr->component_index = ci;
     /* For compression, we never do DCT scaling. */
@@ -278,25 +325,42 @@ validate_script(j_compress_ptr cinfo)
  * determine whether it uses progressive JPEG, and set cinfo->progressive_mode.
  */
 {
-  const jpeg_scan_info *scanptr;
+#ifdef __SAFE_C__
+  const jpeg_scan_info * __bidi_indexable scans;
+#else
+  const jpeg_scan_info *scans;
+#endif
+  const jpeg_scan_info *J_SINGLE scanptr;
   int scanno, ncomps, ci, thisi;
   int Ss, Se, Ah, Al;
   boolean component_sent[MAX_COMPONENTS];
 #ifdef C_PROGRESSIVE_SUPPORTED
-  int coefi, *last_bitpos_ptr;
+  int coefi;
+#ifdef __SAFE_C__
+  int * __bidi_indexable last_bitpos_view;
+#else
+  int *last_bitpos_view;
+#endif
   int last_bitpos[MAX_COMPONENTS][DCTSIZE2];
   /* -1 until that coefficient has been seen; then last Al for it */
 #endif
 
   if (cinfo->num_scans <= 0)
     ERREXIT1(cinfo, JERR_BAD_SCAN_SCRIPT, 0);
+  if (cinfo->scan_info == NULL)
+    J_SAFE_ABORT();
+  /* scan_info is an array of num_scans entries. */
+  J_UNSAFE_BEGIN
+  scans = J_FORGE_BIDI(const jpeg_scan_info *, cinfo->scan_info,
+                       (size_t)cinfo->num_scans);
+  J_UNSAFE_END;
 
 #ifndef C_MULTISCAN_FILES_SUPPORTED
   if (cinfo->num_scans > 1)
     ERREXIT(cinfo, JERR_NOT_COMPILED);
 #endif
 
-  scanptr = cinfo->scan_info;
+  scanptr = &scans[0];
   if (scanptr->Ss != 0 && scanptr->Se == 0) {
 #ifdef C_LOSSLESS_SUPPORTED
     cinfo->master->lossless = TRUE;
@@ -314,10 +378,13 @@ validate_script(j_compress_ptr cinfo)
 #ifdef C_PROGRESSIVE_SUPPORTED
     cinfo->progressive_mode = TRUE;
     cinfo->master->lossless = FALSE;
-    last_bitpos_ptr = &last_bitpos[0][0];
+    J_UNSAFE_BEGIN
+    last_bitpos_view = J_FORGE_BIDI(int *, last_bitpos,
+                                    (size_t)MAX_COMPONENTS * DCTSIZE2);
     for (ci = 0; ci < cinfo->num_components; ci++)
       for (coefi = 0; coefi < DCTSIZE2; coefi++)
-        *last_bitpos_ptr++ = -1;
+        *last_bitpos_view++ = -1;
+    J_UNSAFE_END;
 #else
     ERREXIT(cinfo, JERR_NOT_COMPILED);
 #endif
@@ -327,7 +394,8 @@ validate_script(j_compress_ptr cinfo)
       component_sent[ci] = FALSE;
   }
 
-  for (scanno = 1; scanno <= cinfo->num_scans; scanptr++, scanno++) {
+  for (scanno = 1; scanno <= cinfo->num_scans; scanno++) {
+    scanptr = &scans[scanno - 1];
     /* Validate component indexes */
     ncomps = scanptr->comps_in_scan;
     if (ncomps <= 0 || ncomps > MAX_COMPS_IN_SCAN)
@@ -367,20 +435,23 @@ validate_script(j_compress_ptr cinfo)
           ERREXIT1(cinfo, JERR_BAD_PROG_SCRIPT, scanno);
       }
       for (ci = 0; ci < ncomps; ci++) {
-        last_bitpos_ptr = &last_bitpos[scanptr->component_index[ci]][0];
-        if (Ss != 0 && last_bitpos_ptr[0] < 0) /* AC without prior DC scan */
+        J_UNSAFE_BEGIN
+        last_bitpos_view = J_FORGE_BIDI(int *,
+            &last_bitpos[scanptr->component_index[ci]][0], DCTSIZE2);
+        J_UNSAFE_END;
+        if (Ss != 0 && last_bitpos_view[0] < 0) /* AC without prior DC scan */
           ERREXIT1(cinfo, JERR_BAD_PROG_SCRIPT, scanno);
         for (coefi = Ss; coefi <= Se; coefi++) {
-          if (last_bitpos_ptr[coefi] < 0) {
+          if (last_bitpos_view[coefi] < 0) {
             /* first scan of this coefficient */
             if (Ah != 0)
               ERREXIT1(cinfo, JERR_BAD_PROG_SCRIPT, scanno);
           } else {
             /* not first scan */
-            if (Ah != last_bitpos_ptr[coefi] || Al != Ah - 1)
+            if (Ah != last_bitpos_view[coefi] || Al != Ah - 1)
               ERREXIT1(cinfo, JERR_BAD_PROG_SCRIPT, scanno);
           }
-          last_bitpos_ptr[coefi] = Al;
+          last_bitpos_view[coefi] = Al;
         }
       }
 #endif
@@ -443,17 +514,38 @@ select_scan_parameters(j_compress_ptr cinfo)
 /* Set up the scan parameters for the current scan */
 {
   int ci;
+#ifdef __SAFE_C__
+  jpeg_component_info * __bidi_indexable comps;
+  const jpeg_scan_info * __bidi_indexable scans;
+#else
+  jpeg_component_info *comps;
+  const jpeg_scan_info *scans;
+#endif
+  const jpeg_scan_info *J_SINGLE scanptr;
+
+  if (cinfo->comp_info == NULL)
+    J_SAFE_ABORT();
+  /* comp_info contains num_components elements. */
+  J_UNSAFE_BEGIN
+  comps = J_FORGE_BIDI(jpeg_component_info *, cinfo->comp_info,
+                       (size_t)cinfo->num_components);
+  J_UNSAFE_END;
 
 #ifdef NEED_SCAN_SCRIPT
   if (cinfo->scan_info != NULL) {
     /* Prepare for current scan --- the script is already validated */
-    my_master_ptr master = (my_master_ptr)cinfo->master;
-    const jpeg_scan_info *scanptr = cinfo->scan_info + master->scan_number;
+    my_master_ptr master = jcmaster_master(cinfo->master);
+    /* scan_info contains num_scans elements. */
+    J_UNSAFE_BEGIN
+    scans = J_FORGE_BIDI(const jpeg_scan_info *, cinfo->scan_info,
+                         (size_t)cinfo->num_scans);
+    J_UNSAFE_END;
+    scanptr = &scans[master->scan_number];
 
     cinfo->comps_in_scan = scanptr->comps_in_scan;
     for (ci = 0; ci < scanptr->comps_in_scan; ci++) {
       cinfo->cur_comp_info[ci] =
-        &cinfo->comp_info[scanptr->component_index[ci]];
+        &comps[scanptr->component_index[ci]];
     }
     cinfo->Ss = scanptr->Ss;
     cinfo->Se = scanptr->Se;
@@ -468,7 +560,7 @@ select_scan_parameters(j_compress_ptr cinfo)
                MAX_COMPS_IN_SCAN);
     cinfo->comps_in_scan = cinfo->num_components;
     for (ci = 0; ci < cinfo->num_components; ci++) {
-      cinfo->cur_comp_info[ci] = &cinfo->comp_info[ci];
+      cinfo->cur_comp_info[ci] = &comps[ci];
     }
     if (!cinfo->master->lossless) {
       cinfo->Ss = 0;
@@ -493,6 +585,8 @@ per_scan_setup(j_compress_ptr cinfo)
 
     /* Noninterleaved (single-component) scan */
     compptr = cinfo->cur_comp_info[0];
+    if (compptr == NULL)
+      J_SAFE_ABORT();
 
     /* Overall image size in MCUs */
     cinfo->MCUs_per_row = compptr->width_in_blocks;
@@ -534,6 +628,8 @@ per_scan_setup(j_compress_ptr cinfo)
 
     for (ci = 0; ci < cinfo->comps_in_scan; ci++) {
       compptr = cinfo->cur_comp_info[ci];
+      if (compptr == NULL)
+        J_SAFE_ABORT();
       /* Sampling factors give # of blocks of component in each MCU */
       compptr->MCU_width = compptr->h_samp_factor;
       compptr->MCU_height = compptr->v_samp_factor;
@@ -577,7 +673,7 @@ per_scan_setup(j_compress_ptr cinfo)
 METHODDEF(void)
 prepare_for_pass(j_compress_ptr cinfo)
 {
-  my_master_ptr master = (my_master_ptr)cinfo->master;
+  my_master_ptr master = jcmaster_master(cinfo->master);
 
   switch (master->pass_type) {
   case main_pass:
@@ -680,7 +776,7 @@ pass_startup(j_compress_ptr cinfo)
 METHODDEF(void)
 finish_pass_master(j_compress_ptr cinfo)
 {
-  my_master_ptr master = (my_master_ptr)cinfo->master;
+  my_master_ptr master = jcmaster_master(cinfo->master);
 
   /* The entropy coder always needs an end-of-pass call,
    * either to analyze statistics or to flush its output buffer.
@@ -720,7 +816,7 @@ finish_pass_master(j_compress_ptr cinfo)
 GLOBAL(void)
 jinit_c_master_control(j_compress_ptr cinfo, boolean transcode_only)
 {
-  my_master_ptr master = (my_master_ptr)cinfo->master;
+  my_master_ptr master = jcmaster_master(cinfo->master);
   boolean empty_huff_tables = TRUE;
   int i;
 
@@ -752,14 +848,26 @@ jinit_c_master_control(j_compress_ptr cinfo, boolean transcode_only)
    */
   if (cinfo->master->lossless) {
     int ci;
-    jpeg_component_info *compptr;
+#ifdef __SAFE_C__
+    jpeg_component_info * __bidi_indexable comps;
+#else
+    jpeg_component_info *comps;
+#endif
 
     cinfo->raw_data_in = FALSE;
     cinfo->smoothing_factor = 0;
     jpeg_default_colorspace(cinfo);
-    for (ci = 0, compptr = cinfo->comp_info; ci < cinfo->num_components;
-         ci++, compptr++)
-      compptr->h_samp_factor = compptr->v_samp_factor = 1;
+    if (cinfo->comp_info == NULL)
+      J_SAFE_ABORT();
+    /* The lossless loop uses the same component array contract. */
+    J_UNSAFE_BEGIN
+    comps = J_FORGE_BIDI(jpeg_component_info *, cinfo->comp_info,
+                         (size_t)cinfo->num_components);
+    J_UNSAFE_END;
+    for (ci = 0; ci < cinfo->num_components; ci++) {
+      comps[ci].h_samp_factor = 1;
+      comps[ci].v_samp_factor = 1;
+    }
   }
 #endif
 

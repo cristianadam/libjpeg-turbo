@@ -22,6 +22,27 @@
 #include "jpeglib.h"
 #include "jsamplecomp.h"
 
+/* The common record is the ABI prefix of jpeg_compress_struct. */
+J_UNSAFE static INLINE j_common_ptr
+jcapistd_common(j_compress_ptr cinfo)
+{
+  return (j_common_ptr)cinfo;
+}
+
+#undef ERREXIT
+#define ERREXIT(cinfo, code) \
+  ((cinfo)->err->msg_code = (code), \
+   (*(cinfo)->err->error_exit) (jcapistd_common(cinfo)))
+#undef ERREXIT1
+#define ERREXIT1(cinfo, code, p1) \
+  ((cinfo)->err->msg_code = (code), \
+   (cinfo)->err->msg_parm.i[0] = (p1), \
+   (*(cinfo)->err->error_exit) (jcapistd_common(cinfo)))
+#undef WARNMS
+#define WARNMS(cinfo, code) \
+  ((cinfo)->err->msg_code = (code), \
+   (*(cinfo)->err->emit_message) (jcapistd_common(cinfo), -1))
+
 
 #if BITS_IN_JSAMPLE == 8
 
@@ -50,7 +71,9 @@ jpeg_start_compress(j_compress_ptr cinfo, boolean write_all_tables)
     jpeg_suppress_tables(cinfo, FALSE); /* mark all tables to be written */
 
   /* (Re)initialize error mgr and destination modules */
-  (*cinfo->err->reset_error_mgr) ((j_common_ptr)cinfo);
+  (*cinfo->err->reset_error_mgr) (jcapistd_common(cinfo));
+  if (cinfo->dest == NULL)
+    J_SAFE_ABORT();
   (*cinfo->dest->init_destination) (cinfo);
   /* Perform master selection of active modules */
   jinit_compress_master(cinfo);
@@ -113,7 +136,7 @@ _jpeg_write_scanlines(j_compress_ptr cinfo, _JSAMPARRAY scanlines,
   if (cinfo->progress != NULL) {
     cinfo->progress->pass_counter = (long)cinfo->next_scanline;
     cinfo->progress->pass_limit = (long)cinfo->image_height;
-    (*cinfo->progress->progress_monitor) ((j_common_ptr)cinfo);
+    (*cinfo->progress->progress_monitor) (jcapistd_common(cinfo));
   }
 
   /* Give master control module another chance if this is first call to
@@ -172,7 +195,7 @@ _jpeg_write_raw_data(j_compress_ptr cinfo, _JSAMPIMAGE data,
   if (cinfo->progress != NULL) {
     cinfo->progress->pass_counter = (long)cinfo->next_scanline;
     cinfo->progress->pass_limit = (long)cinfo->image_height;
-    (*cinfo->progress->progress_monitor) ((j_common_ptr)cinfo);
+    (*cinfo->progress->progress_monitor) (jcapistd_common(cinfo));
   }
 
   /* Give master control module another chance if this is first call to

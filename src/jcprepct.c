@@ -23,8 +23,26 @@
 #include "jinclude.h"
 #include "jpeglib.h"
 #include "jsamplecomp.h"
+#include <stdint.h>
 #ifdef WITH_PROFILE
 #include "tjutil.h"
+#endif
+
+/* The common record is the ABI prefix of jpeg_compress_struct. */
+J_UNSAFE static INLINE j_common_ptr
+jcprepct_common(j_compress_ptr cinfo)
+{
+  return (j_common_ptr)cinfo;
+}
+
+#ifdef __SAFE_C__
+typedef jpeg_component_info * __bidi_indexable jcprepct_component_view;
+typedef _JSAMPARRAY * __bidi_indexable jcprepct_sample_image_view;
+typedef _JSAMPROW * __bidi_indexable jcprepct_sample_array_view;
+#else
+typedef jpeg_component_info *jcprepct_component_view;
+typedef _JSAMPARRAY *jcprepct_sample_image_view;
+typedef _JSAMPROW *jcprepct_sample_array_view;
 #endif
 
 
@@ -75,10 +93,62 @@ typedef struct {
 #ifdef CONTEXT_ROWS_SUPPORTED   /* only needed for context case */
   int this_row_group;           /* starting row index of group to process */
   int next_buf_stop;            /* downsample when we reach this index */
+  _JSAMPARRAY color_buf_base[MAX_COMPONENTS]; /* wrapped row-pointer bases */
 #endif
 } my_prep_controller;
 
 typedef my_prep_controller *my_prep_ptr;
+
+/* Private and public preprocessing controllers share an ABI prefix. */
+J_UNSAFE static INLINE my_prep_ptr
+jcprepct_prep(struct jpeg_c_prep_controller *p)
+{
+  return (my_prep_ptr)p;
+}
+
+/* alloc_small returned one private preprocessing controller. */
+J_UNSAFE static INLINE my_prep_ptr
+jcprepct_prep_from_void(void *p)
+{
+  return (my_prep_ptr)p;
+}
+
+/* The allocator returns a row-pointer array whose sample precision is
+ * selected by the wrapper rather than by JSAMPLE. */
+J_UNSAFE static INLINE _JSAMPARRAY
+jcprepct_sarray_from_void(JSAMPARRAY p, size_t count)
+{
+#ifdef __SAFE_C__
+  void * __bidi_indexable view;
+#else
+  void *view;
+#endif
+  view = J_FORGE_BYTES(void *, (void *)p, count * sizeof(_JSAMPROW));
+  return (_JSAMPARRAY)view;
+}
+
+/* alloc_small returned a row-pointer array, not a sample array. */
+J_UNSAFE static INLINE _JSAMPARRAY
+jcprepct_row_pointers_from_void(void *p, size_t count)
+{
+#ifdef __SAFE_C__
+  void * __bidi_indexable view;
+#else
+  void *view;
+#endif
+  view = J_FORGE_BYTES(void *, p, count * sizeof(_JSAMPROW));
+  return (_JSAMPARRAY)view;
+}
+
+#undef ERREXIT
+#define ERREXIT(cinfo, code) \
+  ((cinfo)->err->msg_code = (code), \
+   (*(cinfo)->err->error_exit) (jcprepct_common(cinfo)))
+#undef ERREXIT1
+#define ERREXIT1(cinfo, code, p1) \
+  ((cinfo)->err->msg_code = (code), \
+   (cinfo)->err->msg_parm.i[0] = (p1), \
+   (*(cinfo)->err->error_exit) (jcprepct_common(cinfo)))
 
 
 /*
@@ -88,7 +158,7 @@ typedef my_prep_controller *my_prep_ptr;
 METHODDEF(void)
 start_pass_prep(j_compress_ptr cinfo, J_BUF_MODE pass_mode)
 {
-  my_prep_ptr prep = (my_prep_ptr)cinfo->prep;
+  my_prep_ptr prep = jcprepct_prep(cinfo->prep);
 
   if (pass_mode != JBUF_PASS_THRU)
     ERREXIT(cinfo, JERR_BAD_BUFFER_MODE);
@@ -113,15 +183,34 @@ start_pass_prep(j_compress_ptr cinfo, J_BUF_MODE pass_mode)
  * by duplicating the bottom row.
  */
 
+/* The bottom-edge copy uses the context row immediately before image_data.
+ * Include that row in the view and adjust both indices accordingly. */
+J_UNSAFE static INLINE jcprepct_sample_array_view
+jcprepct_bottom_edge_rows(_JSAMPARRAY image_data, int output_rows)
+{
+  _JSAMPROW *base;
+  intptr_t address = (intptr_t)image_data - (intptr_t)sizeof(_JSAMPROW);
+  base = J_FORGE_SINGLE(_JSAMPROW *, (void *)address);
+  return J_FORGE_BIDI(_JSAMPROW *, base, (size_t)output_rows + 1);
+}
+
 LOCAL(void)
 expand_bottom_edge(_JSAMPARRAY image_data, JDIMENSION num_cols, int input_rows,
                    int output_rows)
 {
   register int row;
+  jcprepct_sample_array_view image;
+
+  if (output_rows <= input_rows)
+    return;
+  if (image_data == NULL)
+    J_SAFE_ABORT();
+  /* The destination row array contains output_rows row pointers, plus the
+   * context row immediately before it. */
+  image = jcprepct_bottom_edge_rows(image_data, output_rows);
 
   for (row = input_rows; row < output_rows; row++) {
-    _jcopy_sample_rows(image_data, input_rows - 1, image_data, row, 1,
-                       num_cols);
+    _jcopy_sample_rows(image, input_rows, image, row + 1, 1, num_cols);
   }
 }
 
@@ -141,11 +230,30 @@ pre_process_data(j_compress_ptr cinfo, _JSAMPARRAY input_buf,
                  _JSAMPIMAGE output_buf, JDIMENSION *out_row_group_ctr,
                  JDIMENSION out_row_groups_avail)
 {
-  my_prep_ptr prep = (my_prep_ptr)cinfo->prep;
+  my_prep_ptr prep = jcprepct_prep(cinfo->prep);
   int numrows, ci;
   JDIMENSION inrows;
   jpeg_component_info *compptr;
   int data_unit = cinfo->master->lossless ? 1 : DCTSIZE;
+  jcprepct_sample_array_view input;
+  jcprepct_sample_image_view output;
+  jcprepct_component_view components;
+
+  if (in_row_ctr == NULL || out_row_group_ctr == NULL)
+    J_SAFE_ABORT();
+  if (*in_row_ctr >= in_rows_avail ||
+      *out_row_group_ctr >= out_row_groups_avail)
+    return;
+  if (input_buf == NULL || output_buf == NULL || cinfo->comp_info == NULL)
+    J_SAFE_ABORT();
+  /* The caller supplies in_rows_avail rows and one output plane per component. */
+  J_UNSAFE_BEGIN
+  input = J_FORGE_BIDI(_JSAMPROW *, input_buf, (size_t)in_rows_avail);
+  output = J_FORGE_BIDI(_JSAMPARRAY *, output_buf,
+                        (size_t)cinfo->num_components);
+  components = J_FORGE_BIDI(jpeg_component_info *, cinfo->comp_info,
+                            (size_t)cinfo->num_components);
+  J_UNSAFE_END;
 
   while (*in_row_ctr < in_rows_avail &&
          *out_row_group_ctr < out_row_groups_avail) {
@@ -156,7 +264,7 @@ pre_process_data(j_compress_ptr cinfo, _JSAMPARRAY input_buf,
 #ifdef WITH_PROFILE
     cinfo->master->start = getTime();
 #endif
-    (*cinfo->cconvert->_color_convert) (cinfo, input_buf + *in_row_ctr,
+    (*cinfo->cconvert->_color_convert) (cinfo, input + *in_row_ctr,
                                         prep->color_buf,
                                         (JDIMENSION)prep->next_buf_row,
                                         numrows);
@@ -184,7 +292,7 @@ pre_process_data(j_compress_ptr cinfo, _JSAMPARRAY input_buf,
 #endif
       (*cinfo->downsample->_downsample) (cinfo,
                                          prep->color_buf, (JDIMENSION)0,
-                                         output_buf, *out_row_group_ctr);
+                                         output, *out_row_group_ctr);
 #ifdef WITH_PROFILE
       cinfo->master->downsample_elapsed += getTime() - cinfo->master->start;
       cinfo->master->downsample_msamples +=
@@ -197,9 +305,9 @@ pre_process_data(j_compress_ptr cinfo, _JSAMPARRAY input_buf,
      * Note we assume the caller is providing a one-iMCU-height output buffer!
      */
     if (prep->rows_to_go == 0 && *out_row_group_ctr < out_row_groups_avail) {
-      for (ci = 0, compptr = cinfo->comp_info; ci < cinfo->num_components;
-           ci++, compptr++) {
-        expand_bottom_edge(output_buf[ci],
+      for (ci = 0; ci < cinfo->num_components; ci++) {
+        compptr = &components[ci];
+        expand_bottom_edge(output[ci],
                            compptr->width_in_blocks * data_unit,
                            (int)(*out_row_group_ctr * compptr->v_samp_factor),
                            (int)(out_row_groups_avail * compptr->v_samp_factor));
@@ -223,13 +331,36 @@ pre_process_context(j_compress_ptr cinfo, _JSAMPARRAY input_buf,
                     _JSAMPIMAGE output_buf, JDIMENSION *out_row_group_ctr,
                     JDIMENSION out_row_groups_avail)
 {
-  my_prep_ptr prep = (my_prep_ptr)cinfo->prep;
+  my_prep_ptr prep = jcprepct_prep(cinfo->prep);
   int numrows, ci;
   int buf_height = cinfo->max_v_samp_factor * 3;
   JDIMENSION inrows;
+  jcprepct_sample_array_view input;
+  jcprepct_sample_image_view output;
+
+  if (in_row_ctr == NULL || out_row_group_ctr == NULL)
+    J_SAFE_ABORT();
+  if (*out_row_group_ctr >= out_row_groups_avail)
+    return;
+  if (output_buf == NULL)
+    J_SAFE_ABORT();
+  input = NULL;
+  if (*in_row_ctr < in_rows_avail) {
+    if (input_buf == NULL)
+      J_SAFE_ABORT();
+    J_UNSAFE_BEGIN
+    input = J_FORGE_BIDI(_JSAMPROW *, input_buf, (size_t)in_rows_avail);
+    J_UNSAFE_END;
+  }
+  J_UNSAFE_BEGIN
+  output = J_FORGE_BIDI(_JSAMPARRAY *, output_buf,
+                        (size_t)cinfo->num_components);
+  J_UNSAFE_END;
 
   while (*out_row_group_ctr < out_row_groups_avail) {
     if (*in_row_ctr < in_rows_avail) {
+      if (input == NULL)
+        J_SAFE_ABORT();
       /* Do color conversion to fill the conversion buffer. */
       inrows = in_rows_avail - *in_row_ctr;
       numrows = prep->next_buf_stop - prep->next_buf_row;
@@ -237,7 +368,7 @@ pre_process_context(j_compress_ptr cinfo, _JSAMPARRAY input_buf,
 #ifdef WITH_PROFILE
       cinfo->master->start = getTime();
 #endif
-      (*cinfo->cconvert->_color_convert) (cinfo, input_buf + *in_row_ctr,
+      (*cinfo->cconvert->_color_convert) (cinfo, input + *in_row_ctr,
                                           prep->color_buf,
                                           (JDIMENSION)prep->next_buf_row,
                                           numrows);
@@ -250,9 +381,17 @@ pre_process_context(j_compress_ptr cinfo, _JSAMPARRAY input_buf,
       if (prep->rows_to_go == cinfo->image_height) {
         for (ci = 0; ci < cinfo->num_components; ci++) {
           int row;
+          jcprepct_sample_array_view context;
+          if (prep->color_buf_base[ci] == NULL)
+            J_SAFE_ABORT();
+          J_UNSAFE_BEGIN
+          context = J_FORGE_BIDI(_JSAMPROW *, prep->color_buf_base[ci],
+                                 (size_t)(5 * cinfo->max_v_samp_factor));
+          J_UNSAFE_END;
           for (row = 1; row <= cinfo->max_v_samp_factor; row++) {
-            _jcopy_sample_rows(prep->color_buf[ci], 0, prep->color_buf[ci],
-                               -row, 1, cinfo->image_width);
+            _jcopy_sample_rows(context + cinfo->max_v_samp_factor, 0,
+                               context + cinfo->max_v_samp_factor - row, 0,
+                               1, cinfo->image_width);
           }
         }
       }
@@ -279,7 +418,7 @@ pre_process_context(j_compress_ptr cinfo, _JSAMPARRAY input_buf,
 #endif
       (*cinfo->downsample->_downsample) (cinfo, prep->color_buf,
                                          (JDIMENSION)prep->this_row_group,
-                                         output_buf, *out_row_group_ctr);
+                                         output, *out_row_group_ctr);
 #ifdef WITH_PROFILE
       cinfo->master->downsample_elapsed += getTime() - cinfo->master->start;
       cinfo->master->downsample_msamples +=
@@ -305,42 +444,59 @@ pre_process_context(j_compress_ptr cinfo, _JSAMPARRAY input_buf,
 LOCAL(void)
 create_context_buffer(j_compress_ptr cinfo)
 {
-  my_prep_ptr prep = (my_prep_ptr)cinfo->prep;
+  my_prep_ptr prep = jcprepct_prep(cinfo->prep);
   int rgroup_height = cinfo->max_v_samp_factor;
   int ci, i;
   jpeg_component_info *compptr;
   _JSAMPARRAY true_buffer, fake_buffer;
+  jcprepct_sample_array_view fake, true_rows;
+  jcprepct_component_view components;
   int data_unit = cinfo->master->lossless ? 1 : DCTSIZE;
+
+  if (cinfo->mem == NULL || cinfo->comp_info == NULL)
+    J_SAFE_ABORT();
 
   /* Grab enough space for fake row pointers for all the components;
    * we need five row groups' worth of pointers for each component.
    */
-  fake_buffer = (_JSAMPARRAY)
-    (*cinfo->mem->alloc_small) ((j_common_ptr)cinfo, JPOOL_IMAGE,
-                                (cinfo->num_components * 5 * rgroup_height) *
-                                sizeof(_JSAMPROW));
+  fake_buffer = jcprepct_row_pointers_from_void
+    ((*cinfo->mem->alloc_small) (jcprepct_common(cinfo), JPOOL_IMAGE,
+                                 (cinfo->num_components * 5 * rgroup_height) *
+                                 sizeof(_JSAMPROW)),
+     (size_t)(cinfo->num_components * 5 * rgroup_height));
+  J_UNSAFE_BEGIN
+  fake = J_FORGE_BIDI(_JSAMPROW *, fake_buffer,
+                      (size_t)(cinfo->num_components * 5 * rgroup_height));
+  components = J_FORGE_BIDI(jpeg_component_info *, cinfo->comp_info,
+                            (size_t)cinfo->num_components);
+  J_UNSAFE_END;
 
-  for (ci = 0, compptr = cinfo->comp_info; ci < cinfo->num_components;
-       ci++, compptr++) {
+  for (ci = 0; ci < cinfo->num_components; ci++) {
+    compptr = &components[ci];
     /* Allocate the actual buffer space (3 row groups) for this component.
      * We make the buffer wide enough to allow the downsampler to edge-expand
      * horizontally within the buffer, if it so chooses.
      */
-    true_buffer = (_JSAMPARRAY)(*cinfo->mem->alloc_sarray)
-      ((j_common_ptr)cinfo, JPOOL_IMAGE,
-       (JDIMENSION)(((long)compptr->width_in_blocks * data_unit *
-                     cinfo->max_h_samp_factor) / compptr->h_samp_factor),
-       (JDIMENSION)(3 * rgroup_height));
+    true_buffer = jcprepct_sarray_from_void
+      ((*cinfo->mem->alloc_sarray)
+       (jcprepct_common(cinfo), JPOOL_IMAGE,
+        (JDIMENSION)(((long)compptr->width_in_blocks * data_unit *
+                      cinfo->max_h_samp_factor) / compptr->h_samp_factor),
+        (JDIMENSION)(3 * rgroup_height)), (size_t)(3 * rgroup_height));
+    J_UNSAFE_BEGIN
+    true_rows = J_FORGE_BIDI(_JSAMPROW *, true_buffer,
+                             (size_t)(3 * rgroup_height));
+    J_UNSAFE_END;
     /* Copy true buffer row pointers into the middle of the fake row array */
-    memcpy(fake_buffer + rgroup_height, true_buffer,
+    memcpy(fake + ci * 5 * rgroup_height + rgroup_height, true_rows,
            3 * rgroup_height * sizeof(_JSAMPROW));
     /* Fill in the above and below wraparound pointers */
     for (i = 0; i < rgroup_height; i++) {
-      fake_buffer[i] = true_buffer[2 * rgroup_height + i];
-      fake_buffer[4 * rgroup_height + i] = true_buffer[i];
+      fake[ci * 5 * rgroup_height + i] = true_rows[2 * rgroup_height + i];
+      fake[ci * 5 * rgroup_height + 4 * rgroup_height + i] = true_rows[i];
     }
-    prep->color_buf[ci] = fake_buffer + rgroup_height;
-    fake_buffer += 5 * rgroup_height; /* point to space for next component */
+    prep->color_buf_base[ci] = &fake[ci * 5 * rgroup_height];
+    prep->color_buf[ci] = &fake[ci * 5 * rgroup_height + rgroup_height];
   }
 }
 
@@ -357,6 +513,7 @@ _jinit_c_prep_controller(j_compress_ptr cinfo, boolean need_full_buffer)
   my_prep_ptr prep;
   int ci;
   jpeg_component_info *compptr;
+  jcprepct_component_view components;
   int data_unit = cinfo->master->lossless ? 1 : DCTSIZE;
 
 #ifdef C_LOSSLESS_SUPPORTED
@@ -378,10 +535,12 @@ _jinit_c_prep_controller(j_compress_ptr cinfo, boolean need_full_buffer)
   if (need_full_buffer)         /* safety check */
     ERREXIT(cinfo, JERR_BAD_BUFFER_MODE);
 
-  prep = (my_prep_ptr)
-    (*cinfo->mem->alloc_small) ((j_common_ptr)cinfo, JPOOL_IMAGE,
-                                sizeof(my_prep_controller));
-  cinfo->prep = (struct jpeg_c_prep_controller *)prep;
+  if (cinfo->mem == NULL || cinfo->downsample == NULL)
+    J_SAFE_ABORT();
+  prep = jcprepct_prep_from_void
+    ((*cinfo->mem->alloc_small) (jcprepct_common(cinfo), JPOOL_IMAGE,
+                                 sizeof(my_prep_controller)));
+  cinfo->prep = &prep->pub;
   prep->pub.start_pass = start_pass_prep;
 
   /* Allocate the color conversion buffer.
@@ -399,13 +558,21 @@ _jinit_c_prep_controller(j_compress_ptr cinfo, boolean need_full_buffer)
   } else {
     /* No context, just make it tall enough for one row group */
     prep->pub._pre_process_data = pre_process_data;
-    for (ci = 0, compptr = cinfo->comp_info; ci < cinfo->num_components;
-         ci++, compptr++) {
-      prep->color_buf[ci] = (_JSAMPARRAY)(*cinfo->mem->alloc_sarray)
-        ((j_common_ptr)cinfo, JPOOL_IMAGE,
-         (JDIMENSION)(((long)compptr->width_in_blocks * data_unit *
-                       cinfo->max_h_samp_factor) / compptr->h_samp_factor),
-         (JDIMENSION)cinfo->max_v_samp_factor);
+    if (cinfo->comp_info == NULL)
+      J_SAFE_ABORT();
+    J_UNSAFE_BEGIN
+    components = J_FORGE_BIDI(jpeg_component_info *, cinfo->comp_info,
+                              (size_t)cinfo->num_components);
+    J_UNSAFE_END;
+    for (ci = 0; ci < cinfo->num_components; ci++) {
+      compptr = &components[ci];
+      prep->color_buf[ci] = jcprepct_sarray_from_void
+        ((*cinfo->mem->alloc_sarray)
+         (jcprepct_common(cinfo), JPOOL_IMAGE,
+          (JDIMENSION)(((long)compptr->width_in_blocks * data_unit *
+                        cinfo->max_h_samp_factor) / compptr->h_samp_factor),
+          (JDIMENSION)cinfo->max_v_samp_factor),
+         (size_t)cinfo->max_v_samp_factor);
     }
   }
 }

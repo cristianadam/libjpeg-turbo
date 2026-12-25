@@ -31,6 +31,8 @@
 #ifndef JPEGLIB_H
 #define JPEGLIB_H
 
+#include "jsafe-c.h"
+
 /*
  * First we include the configuration files that record how this
  * installation of the JPEG library is set up.  jconfig.h can be
@@ -223,7 +225,7 @@ typedef struct {
    * See jdinput.c comments about the need for this information.
    * This field is currently used only for decompression.
    */
-  JQUANT_TBL *quant_table;
+  JQUANT_TBL *J_NULLABLE quant_table;
 
   /* Private per-component storage for DCT or IDCT subsystem. */
   void *dct_table;
@@ -248,7 +250,7 @@ typedef struct {
 typedef struct jpeg_marker_struct *jpeg_saved_marker_ptr;
 
 struct jpeg_marker_struct {
-  jpeg_saved_marker_ptr next;   /* next in list, or NULL */
+  jpeg_saved_marker_ptr J_NULLABLE next;   /* next in list, or NULL */
   UINT8 marker;                 /* marker code: JPEG_COM, or JPEG_APP0+n */
   unsigned int original_length; /* # bytes of data in the file */
   unsigned int data_length;     /* # bytes of data saved at data[] */
@@ -317,9 +319,9 @@ typedef enum {
 
 #define jpeg_common_fields \
   struct jpeg_error_mgr *err;   /* Error handler module */ \
-  struct jpeg_memory_mgr *mem;  /* Memory manager module */ \
-  struct jpeg_progress_mgr *progress; /* Progress monitor, or NULL if none */ \
-  void *client_data;            /* Available for use by application */ \
+  struct jpeg_memory_mgr *J_NULLABLE mem;  /* Memory manager module; NULL during create/destroy */ \
+  struct jpeg_progress_mgr *J_NULLABLE progress; /* Progress monitor, or NULL if none */ \
+  void *J_NULLABLE client_data;      /* Available for use by application */ \
   boolean is_decompressor;      /* So common code can tell which is which */ \
   int global_state              /* For checking call sequence validity */
 
@@ -346,7 +348,7 @@ struct jpeg_compress_struct {
   jpeg_common_fields;           /* Fields shared with jpeg_decompress_struct */
 
   /* Destination for compressed data */
-  struct jpeg_destination_mgr *dest;
+  struct jpeg_destination_mgr *J_NULLABLE dest;
 
   /* Description of source image --- these fields must be filled in by
    * outer application before starting compression.  in_color_space must
@@ -386,10 +388,10 @@ struct jpeg_compress_struct {
   int num_components;           /* # of color components in JPEG image */
   J_COLOR_SPACE jpeg_color_space; /* colorspace of JPEG image */
 
-  jpeg_component_info *comp_info;
+  jpeg_component_info *J_NULLABLE comp_info;
   /* comp_info[i] describes component that appears i'th in SOF */
 
-  JQUANT_TBL *quant_tbl_ptrs[NUM_QUANT_TBLS];
+  JQUANT_TBL *J_NULLABLE quant_tbl_ptrs[NUM_QUANT_TBLS];
 #if JPEG_LIB_VERSION >= 70
   int q_scale_factor[NUM_QUANT_TBLS];
 #endif
@@ -397,8 +399,8 @@ struct jpeg_compress_struct {
    * and corresponding scale factors (percentage, initialized 100).
    */
 
-  JHUFF_TBL *dc_huff_tbl_ptrs[NUM_HUFF_TBLS];
-  JHUFF_TBL *ac_huff_tbl_ptrs[NUM_HUFF_TBLS];
+  JHUFF_TBL *J_NULLABLE dc_huff_tbl_ptrs[NUM_HUFF_TBLS];
+  JHUFF_TBL *J_NULLABLE ac_huff_tbl_ptrs[NUM_HUFF_TBLS];
   /* ptrs to Huffman coding tables, or NULL if not defined */
 
   UINT8 arith_dc_L[NUM_ARITH_TBLS]; /* L values for DC arith-coding tables */
@@ -406,7 +408,7 @@ struct jpeg_compress_struct {
   UINT8 arith_ac_K[NUM_ARITH_TBLS]; /* Kx values for AC arith-coding tables */
 
   int num_scans;                /* # of entries in scan_info array */
-  const jpeg_scan_info *scan_info; /* script for multi-scan file, or NULL */
+  const jpeg_scan_info *J_NULLABLE scan_info; /* script for multi-scan file, or NULL */
   /* The default value of scan_info is NULL, which causes a single-scan
    * sequential JPEG file to be emitted.  To create a multi-scan file,
    * set num_scans and scan_info to point to an array of scan definitions.
@@ -481,7 +483,7 @@ struct jpeg_compress_struct {
    * They describe the components and MCUs actually appearing in the scan.
    */
   int comps_in_scan;            /* # of JPEG components in this scan */
-  jpeg_component_info *cur_comp_info[MAX_COMPS_IN_SCAN];
+  jpeg_component_info *J_NULLABLE cur_comp_info[MAX_COMPS_IN_SCAN];
   /* *cur_comp_info[i] describes component that appears i'th in SOS */
 
   JDIMENSION MCUs_per_row;      /* # of MCUs across the image */
@@ -513,7 +515,7 @@ struct jpeg_compress_struct {
   struct jpeg_downsampler *downsample;
   struct jpeg_forward_dct *fdct;
   struct jpeg_entropy_encoder *entropy;
-  jpeg_scan_info *script_space; /* workspace for jpeg_simple_progression */
+  jpeg_scan_info *J_NULLABLE script_space; /* workspace for jpeg_simple_progression */
   int script_space_size;
 };
 
@@ -524,7 +526,7 @@ struct jpeg_decompress_struct {
   jpeg_common_fields;           /* Fields shared with jpeg_compress_struct */
 
   /* Source of compressed data */
-  struct jpeg_source_mgr *src;
+  struct jpeg_source_mgr *J_NULLABLE src;
 
   /* Basic description of image --- filled in by jpeg_read_header(). */
   /* Application may inspect these values to decide how to process image. */
@@ -588,7 +590,7 @@ struct jpeg_decompress_struct {
    * The map has out_color_components rows and actual_number_of_colors columns.
    */
   int actual_number_of_colors;  /* number of entries in use */
-  JSAMPARRAY colormap;          /* The color map as a 2-D pixel array
+  JSAMPARRAY J_NULLABLE colormap;          /* The color map as a 2-D pixel array
                                    If data_precision is 12, then this is
                                    actually a J12SAMPARRAY, so callers must
                                    type-cast it in order to read/write 12-bit
@@ -624,7 +626,7 @@ struct jpeg_decompress_struct {
    * (thus, 0 at completion of the progression).
    * This pointer is NULL when reading a non-progressive file.
    */
-  int (*coef_bits)[DCTSIZE2];   /* -1 or current Al value for each coef */
+  int (*J_NULLABLE coef_bits)[DCTSIZE2];   /* -1 or current Al value for each coef */
 
   /* Internal JPEG parameters --- the application usually need not look at
    * these fields.  Note that the decompressor output side may not use
@@ -635,11 +637,11 @@ struct jpeg_decompress_struct {
    * datastreams when processing abbreviated JPEG datastreams.
    */
 
-  JQUANT_TBL *quant_tbl_ptrs[NUM_QUANT_TBLS];
+  JQUANT_TBL *J_NULLABLE quant_tbl_ptrs[NUM_QUANT_TBLS];
   /* ptrs to coefficient quantization tables, or NULL if not defined */
 
-  JHUFF_TBL *dc_huff_tbl_ptrs[NUM_HUFF_TBLS];
-  JHUFF_TBL *ac_huff_tbl_ptrs[NUM_HUFF_TBLS];
+  JHUFF_TBL *J_NULLABLE dc_huff_tbl_ptrs[NUM_HUFF_TBLS];
+  JHUFF_TBL *J_NULLABLE ac_huff_tbl_ptrs[NUM_HUFF_TBLS];
   /* ptrs to Huffman coding tables, or NULL if not defined */
 
   /* These parameters are never carried across datastreams, since they
@@ -648,7 +650,7 @@ struct jpeg_decompress_struct {
 
   int data_precision;           /* bits of precision in image data */
 
-  jpeg_component_info *comp_info;
+  jpeg_component_info *J_NULLABLE comp_info;
   /* comp_info[i] describes component that appears i'th in SOF */
 
 #if JPEG_LIB_VERSION >= 80
@@ -682,7 +684,7 @@ struct jpeg_decompress_struct {
    * library, the uninterpreted contents of any or all APPn and COM markers
    * can be saved in a list for examination by the application.
    */
-  jpeg_saved_marker_ptr marker_list; /* Head of list of saved markers */
+  jpeg_saved_marker_ptr J_NULLABLE marker_list; /* Head of list of saved markers */
 
   /* Remaining fields are known throughout decompressor, but generally
    * should not be touched by a surrounding application.
@@ -725,7 +727,7 @@ struct jpeg_decompress_struct {
    * Note that the decompressor output side must not use these fields.
    */
   int comps_in_scan;            /* # of JPEG components in this scan */
-  jpeg_component_info *cur_comp_info[MAX_COMPS_IN_SCAN];
+  jpeg_component_info *J_NULLABLE cur_comp_info[MAX_COMPS_IN_SCAN];
   /* *cur_comp_info[i] describes component that appears i'th in SOS */
 
   JDIMENSION MCUs_per_row;      /* # of MCUs across the image */
@@ -765,7 +767,7 @@ struct jpeg_decompress_struct {
   struct jpeg_entropy_decoder *entropy;
   struct jpeg_inverse_dct *idct;
   struct jpeg_upsampler *upsample;
-  struct jpeg_color_deconverter *cconvert;
+  struct jpeg_color_deconverter *J_NULLABLE cconvert;
   struct jpeg_color_quantizer *cquantize;
 };
 
@@ -830,7 +832,7 @@ struct jpeg_error_mgr {
   /* Second table can be added by application (see cjpeg/djpeg for example).
    * It contains strings numbered first_addon_message..last_addon_message.
    */
-  const char * const *addon_message_table; /* Non-library errors */
+  const char * const *J_NULLABLE addon_message_table; /* Non-library errors */
   int first_addon_message;      /* code for first string in addon table */
   int last_addon_message;       /* code for last string in addon table */
 };
@@ -851,7 +853,7 @@ struct jpeg_progress_mgr {
 /* Data destination object for compression */
 
 struct jpeg_destination_mgr {
-  JOCTET *next_output_byte;     /* => next byte to write in buffer */
+  JOCTET *next_output_byte;     /* => next byte to write in buffer; plain for per-use views */
   size_t free_in_buffer;        /* # of byte spaces remaining in buffer */
 
   void (*init_destination) (j_compress_ptr cinfo);
@@ -863,7 +865,7 @@ struct jpeg_destination_mgr {
 /* Data source object for decompression */
 
 struct jpeg_source_mgr {
-  const JOCTET *next_input_byte; /* => next byte to read from buffer */
+  const JOCTET *J_NULLABLE next_input_byte; /* nullable plain cursor; forge a view per use */
   size_t bytes_in_buffer;       /* # of bytes remaining in buffer */
 
   void (*init_source) (j_decompress_ptr cinfo);
@@ -1212,6 +1214,7 @@ struct jpeg_color_quantizer { long dummy; };
 #ifdef JPEG_INTERNALS
 #include "jpegint.h"            /* fetch private declarations */
 #include "jerror.h"             /* fetch error codes too */
+#include "jmemsys.h"            /* shared virtual-array control blocks */
 #endif
 
 #ifdef __cplusplus

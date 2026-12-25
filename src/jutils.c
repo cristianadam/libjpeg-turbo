@@ -19,6 +19,47 @@
 #include "jpeglib.h"
 #include "jsamplecomp.h"
 
+/* Forge typed views by element count and byte views by byte count. */
+#ifdef __SAFE_C__
+#define JUTILS_FORGE(T, p, n) \
+  __unsafe_forge_bidi_indexable(T, p, (n) * sizeof(*(p)))
+#define JUTILS_FORGE_BYTES(T, p, n) \
+  __unsafe_forge_bidi_indexable(T, p, n)
+typedef _JSAMPROW * __bidi_indexable jutils_rows_view;
+typedef _JSAMPLE * __bidi_indexable jutils_samples_view;
+typedef JBLOCK * __bidi_indexable jutils_blocks_view;
+typedef void * __bidi_indexable jutils_bytes_view;
+#else
+#define JUTILS_FORGE(T, p, n) ((T)(p))
+#define JUTILS_FORGE_BYTES(T, p, n) ((T)(p))
+typedef _JSAMPROW *jutils_rows_view;
+typedef _JSAMPLE *jutils_samples_view;
+typedef JBLOCK *jutils_blocks_view;
+typedef void *jutils_bytes_view;
+#endif
+
+/* The row-array and row extents are supplied by the caller's API contract. */
+J_UNSAFE static INLINE jutils_rows_view
+jutils_rows(_JSAMPARRAY p, size_t count)
+{
+  (void)count;
+  return JUTILS_FORGE(_JSAMPROW *, p, count);
+}
+
+J_UNSAFE static INLINE jutils_samples_view
+jutils_samples(_JSAMPROW p, size_t count)
+{
+  (void)count;
+  return JUTILS_FORGE(_JSAMPLE *, p, count);
+}
+
+J_UNSAFE static INLINE jutils_blocks_view
+jutils_blocks(JBLOCKROW p, size_t count)
+{
+  (void)count;
+  return JUTILS_FORGE(JBLOCK *, p, count);
+}
+
 
 #if BITS_IN_JSAMPLE == 8
 
@@ -108,17 +149,18 @@ _jcopy_sample_rows(_JSAMPARRAY input_array, int source_row,
  * The source and destination arrays must be at least as wide as num_cols.
  */
 {
-  register _JSAMPROW inptr, outptr;
+  jutils_rows_view input_rows, output_rows;
+  jutils_samples_view inrow, outrow;
   register size_t count = (size_t)(num_cols * sizeof(_JSAMPLE));
   register int row;
 
-  input_array += source_row;
-  output_array += dest_row;
+  input_rows = jutils_rows(input_array, (size_t)(source_row + num_rows));
+  output_rows = jutils_rows(output_array, (size_t)(dest_row + num_rows));
 
-  for (row = num_rows; row > 0; row--) {
-    inptr = *input_array++;
-    outptr = *output_array++;
-    memcpy(outptr, inptr, count);
+  for (row = 0; row < num_rows; row++) {
+    inrow = jutils_samples(input_rows[source_row + row], (size_t)num_cols);
+    outrow = jutils_samples(output_rows[dest_row + row], (size_t)num_cols);
+    memcpy(outrow, inrow, count);
   }
 }
 
@@ -133,7 +175,12 @@ jcopy_block_row(JBLOCKROW input_row, JBLOCKROW output_row,
                 JDIMENSION num_blocks)
 /* Copy a row of coefficient blocks from one place to another. */
 {
-  memcpy(output_row, input_row, num_blocks * (DCTSIZE2 * sizeof(JCOEF)));
+  jutils_blocks_view input_blocks, output_blocks;
+
+  input_blocks = jutils_blocks(input_row, (size_t)num_blocks);
+  output_blocks = jutils_blocks(output_row, (size_t)num_blocks);
+  memcpy(output_blocks, input_blocks,
+         num_blocks * (DCTSIZE2 * sizeof(JCOEF)));
 }
 
 
@@ -142,7 +189,12 @@ jzero_far(void *target, size_t bytestozero)
 /* Zero out a chunk of memory. */
 /* This might be sample-array data, block-array data, or alloc_large data. */
 {
-  memset(target, 0, bytestozero);
+  jutils_bytes_view bytes;
+
+  J_UNSAFE_BEGIN
+  bytes = JUTILS_FORGE_BYTES(void *, target, bytestozero);
+  J_UNSAFE_END;
+  memset(bytes, 0, bytestozero);
 }
 
 #endif /* BITS_IN_JSAMPLE == 8 */

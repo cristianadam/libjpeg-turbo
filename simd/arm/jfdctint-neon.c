@@ -76,9 +76,11 @@ ALIGN(16) static const int16_t jsimd_fdct_islow_neon_consts[] = {
  -F_1_961,  F_2_053, -F_2_562,  F_3_072
 };
 
-HIDDEN void
-jsimd_fdct_islow_neon(DCTELEM *data)
+HIDDEN J_SIMD_UNSAFE void
+jsimd_fdct_islow_neon(DCTELEM *data_arg)
 {
+  /* A complete 8x8 DCT block is supplied by the core. */
+  jsimd_dct_elem data = data_arg;
   /* Load DCT constants. */
 #ifdef HAVE_VLD1_S16_X3
   const int16x4x3_t consts = vld1_s16_x3(jsimd_fdct_islow_neon_consts);

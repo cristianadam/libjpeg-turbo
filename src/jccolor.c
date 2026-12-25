@@ -15,10 +15,28 @@
 #define JPEG_INTERNALS
 #include "jinclude.h"
 #include "jpeglib.h"
-#ifdef WITH_SIMD
+#if J_SIMD_ENABLED
 #include "../simd/jsimd.h"
 #endif
 #include "jsamplecomp.h"
+
+/* The common record is the ABI prefix of jpeg_compress_struct. */
+J_UNSAFE static INLINE j_common_ptr
+jccolor_common(j_compress_ptr cinfo)
+{
+  return (j_common_ptr)cinfo;
+}
+
+/* Keep the legacy error macros' casts inside one documented trust boundary. */
+#undef ERREXIT
+#define ERREXIT(cinfo, code) \
+  ((cinfo)->err->msg_code = (code), \
+   (*(cinfo)->err->error_exit) (jccolor_common(cinfo)))
+#undef ERREXIT1
+#define ERREXIT1(cinfo, code, p1) \
+  ((cinfo)->err->msg_code = (code), \
+   (cinfo)->err->msg_parm.i[0] = (p1), \
+   (*(cinfo)->err->error_exit) (jccolor_common(cinfo)))
 
 
 #if BITS_IN_JSAMPLE != 16 || defined(C_LOSSLESS_SUPPORTED)
@@ -35,6 +53,55 @@ typedef struct {
 } my_color_converter;
 
 typedef my_color_converter *my_cconvert_ptr;
+
+#ifdef __SAFE_C__
+typedef _JSAMPROW * __bidi_indexable jccolor_rows_view;
+typedef _JSAMPARRAY * __bidi_indexable jccolor_planes_view;
+typedef _JSAMPLE * __bidi_indexable jccolor_samples_view;
+typedef JLONG * __bidi_indexable jccolor_table_view;
+#else
+typedef _JSAMPROW *jccolor_rows_view;
+typedef _JSAMPARRAY *jccolor_planes_view;
+typedef _JSAMPLE *jccolor_samples_view;
+typedef JLONG *jccolor_table_view;
+#endif
+
+/* The public converter pointer denotes this private ABI-prefix subobject. */
+J_UNSAFE static INLINE my_cconvert_ptr
+jccolor_cconvert(j_compress_ptr cinfo)
+{
+  return (my_cconvert_ptr)cinfo->cconvert;
+}
+
+/* The reverse cast restores the public ABI-prefix pointer. */
+J_UNSAFE static INLINE struct jpeg_color_converter *
+jccolor_pub(my_cconvert_ptr cconvert)
+{
+  return (struct jpeg_color_converter *)cconvert;
+}
+
+/* Allocator results are cast only here; callers forge their actual extents. */
+J_UNSAFE static INLINE my_cconvert_ptr
+jccolor_converter_from_void(void *p)
+{
+  return (my_cconvert_ptr)p;
+}
+
+/* The table has no pointer fields; its extent is forged by the caller. */
+J_UNSAFE static INLINE JLONG *
+jccolor_table_from_void(void *p)
+{
+  return (JLONG *)p;
+}
+
+LOCAL(void *)
+jccolor_alloc(j_compress_ptr cinfo, size_t size)
+{
+  if (cinfo->mem == NULL)
+    J_SAFE_ABORT();
+  return (*cinfo->mem->alloc_small) (jccolor_common(cinfo), JPOOL_IMAGE,
+                                     size);
+}
 
 
 /**************** RGB -> YCbCr conversion: most common case **************/
@@ -215,31 +282,35 @@ METHODDEF(void)
 rgb_ycc_start(j_compress_ptr cinfo)
 {
 #if BITS_IN_JSAMPLE != 16
-  my_cconvert_ptr cconvert = (my_cconvert_ptr)cinfo->cconvert;
+  my_cconvert_ptr cconvert = jccolor_cconvert(cinfo);
+  jccolor_table_view table;
   JLONG *rgb_ycc_tab;
   JLONG i;
 
   /* Allocate and fill in the conversion tables. */
-  cconvert->rgb_ycc_tab = rgb_ycc_tab = (JLONG *)
-    (*cinfo->mem->alloc_small) ((j_common_ptr)cinfo, JPOOL_IMAGE,
-                                (TABLE_SIZE * sizeof(JLONG)));
+  rgb_ycc_tab = jccolor_table_from_void
+    (jccolor_alloc(cinfo, TABLE_SIZE * sizeof(JLONG)));
+  cconvert->rgb_ycc_tab = rgb_ycc_tab;
+  J_UNSAFE_BEGIN
+  table = J_FORGE_BIDI(JLONG *, rgb_ycc_tab, TABLE_SIZE);
+  J_UNSAFE_END;
 
   for (i = 0; i <= _MAXJSAMPLE; i++) {
-    rgb_ycc_tab[i + R_Y_OFF] = FIX(0.29900) * i;
-    rgb_ycc_tab[i + G_Y_OFF] = FIX(0.58700) * i;
-    rgb_ycc_tab[i + B_Y_OFF] = FIX(0.11400) * i   + ONE_HALF;
-    rgb_ycc_tab[i + R_CB_OFF] = (-FIX(0.16874)) * i;
-    rgb_ycc_tab[i + G_CB_OFF] = (-FIX(0.33126)) * i;
+    table[i + R_Y_OFF] = FIX(0.29900) * i;
+    table[i + G_Y_OFF] = FIX(0.58700) * i;
+    table[i + B_Y_OFF] = FIX(0.11400) * i   + ONE_HALF;
+    table[i + R_CB_OFF] = (-FIX(0.16874)) * i;
+    table[i + G_CB_OFF] = (-FIX(0.33126)) * i;
     /* We use a rounding fudge-factor of 0.5-epsilon for Cb and Cr.
      * This ensures that the maximum output will round to _MAXJSAMPLE
      * not _MAXJSAMPLE+1, and thus that we don't have to range-limit.
      */
-    rgb_ycc_tab[i + B_CB_OFF] = FIX(0.50000) * i  + CBCR_OFFSET + ONE_HALF - 1;
+    table[i + B_CB_OFF] = FIX(0.50000) * i  + CBCR_OFFSET + ONE_HALF - 1;
 /*  B=>Cb and R=>Cr tables are the same
     rgb_ycc_tab[i + R_CR_OFF] = FIX(0.50000) * i  + CBCR_OFFSET + ONE_HALF - 1;
 */
-    rgb_ycc_tab[i + G_CR_OFF] = (-FIX(0.41869)) * i;
-    rgb_ycc_tab[i + B_CR_OFF] = (-FIX(0.08131)) * i;
+    table[i + G_CR_OFF] = (-FIX(0.41869)) * i;
+    table[i + B_CR_OFF] = (-FIX(0.08131)) * i;
   }
 #else
   ERREXIT(cinfo, JERR_CONVERSION_NOTIMPL);
@@ -263,41 +334,58 @@ cmyk_ycck_convert(j_compress_ptr cinfo, _JSAMPARRAY input_buf,
                   _JSAMPIMAGE output_buf, JDIMENSION output_row, int num_rows)
 {
 #if BITS_IN_JSAMPLE != 16
-  my_cconvert_ptr cconvert = (my_cconvert_ptr)cinfo->cconvert;
+  my_cconvert_ptr cconvert = jccolor_cconvert(cinfo);
   register int r, g, b;
-  register JLONG *ctab = cconvert->rgb_ycc_tab;
-  register _JSAMPROW inptr;
-  register _JSAMPROW outptr0, outptr1, outptr2, outptr3;
+  jccolor_table_view ctab;
+  jccolor_rows_view input_rows;
+  jccolor_planes_view output_planes;
+  jccolor_rows_view output_rows0, output_rows1, output_rows2, output_rows3;
+  jccolor_samples_view inrow;
+  jccolor_samples_view outrow0, outrow1, outrow2, outrow3;
   register JDIMENSION col;
   JDIMENSION num_cols = cinfo->image_width;
+  JDIMENSION input_row = 0;
 
+  if (num_rows <= 0)
+    return;
+  J_UNSAFE_BEGIN
+  input_rows = J_FORGE_BIDI(_JSAMPROW *, input_buf, (JDIMENSION)num_rows);
+  output_planes = J_FORGE_BIDI(_JSAMPARRAY *, output_buf, 4);
+  ctab = J_FORGE_BIDI(JLONG *, cconvert->rgb_ycc_tab, TABLE_SIZE);
+  J_UNSAFE_END;
   while (--num_rows >= 0) {
-    inptr = *input_buf++;
-    outptr0 = output_buf[0][output_row];
-    outptr1 = output_buf[1][output_row];
-    outptr2 = output_buf[2][output_row];
-    outptr3 = output_buf[3][output_row];
+    J_UNSAFE_BEGIN
+    inrow = J_FORGE_BIDI(_JSAMPLE *, input_rows[input_row], num_cols * 4);
+    output_rows0 = J_FORGE_BIDI(_JSAMPROW *, output_planes[0], output_row + 1);
+    output_rows1 = J_FORGE_BIDI(_JSAMPROW *, output_planes[1], output_row + 1);
+    output_rows2 = J_FORGE_BIDI(_JSAMPROW *, output_planes[2], output_row + 1);
+    output_rows3 = J_FORGE_BIDI(_JSAMPROW *, output_planes[3], output_row + 1);
+    outrow0 = J_FORGE_BIDI(_JSAMPLE *, output_rows0[output_row], num_cols);
+    outrow1 = J_FORGE_BIDI(_JSAMPLE *, output_rows1[output_row], num_cols);
+    outrow2 = J_FORGE_BIDI(_JSAMPLE *, output_rows2[output_row], num_cols);
+    outrow3 = J_FORGE_BIDI(_JSAMPLE *, output_rows3[output_row], num_cols);
+    J_UNSAFE_END;
+    input_row++;
     output_row++;
     for (col = 0; col < num_cols; col++) {
-      r = _MAXJSAMPLE - RANGE_LIMIT(inptr[0]);
-      g = _MAXJSAMPLE - RANGE_LIMIT(inptr[1]);
-      b = _MAXJSAMPLE - RANGE_LIMIT(inptr[2]);
+      r = _MAXJSAMPLE - RANGE_LIMIT(inrow[col * 4]);
+      g = _MAXJSAMPLE - RANGE_LIMIT(inrow[col * 4 + 1]);
+      b = _MAXJSAMPLE - RANGE_LIMIT(inrow[col * 4 + 2]);
       /* K passes through as-is */
-      outptr3[col] = inptr[3];
-      inptr += 4;
+      outrow3[col] = inrow[col * 4 + 3];
       /* If the inputs are 0.._MAXJSAMPLE, the outputs of these equations
        * must be too; we do not need an explicit range-limiting operation.
        * Hence the value being shifted is never negative, and we don't
        * need the general RIGHT_SHIFT macro.
        */
       /* Y */
-      outptr0[col] = (_JSAMPLE)((ctab[r + R_Y_OFF] + ctab[g + G_Y_OFF] +
+      outrow0[col] = (_JSAMPLE)((ctab[r + R_Y_OFF] + ctab[g + G_Y_OFF] +
                                  ctab[b + B_Y_OFF]) >> SCALEBITS);
       /* Cb */
-      outptr1[col] = (_JSAMPLE)((ctab[r + R_CB_OFF] + ctab[g + G_CB_OFF] +
+      outrow1[col] = (_JSAMPLE)((ctab[r + R_CB_OFF] + ctab[g + G_CB_OFF] +
                                  ctab[b + B_CB_OFF]) >> SCALEBITS);
       /* Cr */
-      outptr2[col] = (_JSAMPLE)((ctab[r + R_CR_OFF] + ctab[g + G_CR_OFF] +
+      outrow2[col] = (_JSAMPLE)((ctab[r + R_CR_OFF] + ctab[g + G_CR_OFF] +
                                  ctab[b + B_CR_OFF]) >> SCALEBITS);
     }
   }
@@ -317,19 +405,32 @@ METHODDEF(void)
 grayscale_convert(j_compress_ptr cinfo, _JSAMPARRAY input_buf,
                   _JSAMPIMAGE output_buf, JDIMENSION output_row, int num_rows)
 {
-  register _JSAMPROW inptr;
-  register _JSAMPROW outptr;
+  jccolor_rows_view input_rows;
+  jccolor_planes_view output_planes;
+  jccolor_rows_view output_rows;
+  jccolor_samples_view inrow, outrow;
   register JDIMENSION col;
   JDIMENSION num_cols = cinfo->image_width;
   int instride = cinfo->input_components;
+  JDIMENSION input_row = 0;
 
+  if (num_rows <= 0)
+    return;
+  J_UNSAFE_BEGIN
+  input_rows = J_FORGE_BIDI(_JSAMPROW *, input_buf, (JDIMENSION)num_rows);
+  output_planes = J_FORGE_BIDI(_JSAMPARRAY *, output_buf, 1);
+  J_UNSAFE_END;
   while (--num_rows >= 0) {
-    inptr = *input_buf++;
-    outptr = output_buf[0][output_row];
+    J_UNSAFE_BEGIN
+    inrow = J_FORGE_BIDI(_JSAMPLE *, input_rows[input_row],
+                         num_cols * (JDIMENSION)instride);
+    output_rows = J_FORGE_BIDI(_JSAMPROW *, output_planes[0], output_row + 1);
+    outrow = J_FORGE_BIDI(_JSAMPLE *, output_rows[output_row], num_cols);
+    J_UNSAFE_END;
+    input_row++;
     output_row++;
     for (col = 0; col < num_cols; col++) {
-      outptr[col] = inptr[0];
-      inptr += instride;
+      outrow[col] = inrow[col * (JDIMENSION)instride];
     }
   }
 }
@@ -345,53 +446,83 @@ METHODDEF(void)
 null_convert(j_compress_ptr cinfo, _JSAMPARRAY input_buf,
              _JSAMPIMAGE output_buf, JDIMENSION output_row, int num_rows)
 {
-  register _JSAMPROW inptr;
-  register _JSAMPROW outptr, outptr0, outptr1, outptr2, outptr3;
+  jccolor_rows_view input_rows;
+  jccolor_planes_view output_planes;
+  jccolor_rows_view output_rows0, output_rows1, output_rows2, output_rows3;
+  jccolor_samples_view inrow;
+  jccolor_samples_view outrow0, outrow1, outrow2, outrow3;
   register JDIMENSION col;
   register int ci;
   int nc = cinfo->num_components;
   JDIMENSION num_cols = cinfo->image_width;
+  JDIMENSION input_row = 0;
+
+  if (num_rows <= 0)
+    return;
+  J_UNSAFE_BEGIN
+  input_rows = J_FORGE_BIDI(_JSAMPROW *, input_buf, (JDIMENSION)num_rows);
+  output_planes = J_FORGE_BIDI(_JSAMPARRAY *, output_buf, (JDIMENSION)nc);
+  J_UNSAFE_END;
 
   if (nc == 3) {
     while (--num_rows >= 0) {
-      inptr = *input_buf++;
-      outptr0 = output_buf[0][output_row];
-      outptr1 = output_buf[1][output_row];
-      outptr2 = output_buf[2][output_row];
+      J_UNSAFE_BEGIN
+      inrow = J_FORGE_BIDI(_JSAMPLE *, input_rows[input_row], num_cols * 3);
+      output_rows0 = J_FORGE_BIDI(_JSAMPROW *, output_planes[0], output_row + 1);
+      output_rows1 = J_FORGE_BIDI(_JSAMPROW *, output_planes[1], output_row + 1);
+      output_rows2 = J_FORGE_BIDI(_JSAMPROW *, output_planes[2], output_row + 1);
+      outrow0 = J_FORGE_BIDI(_JSAMPLE *, output_rows0[output_row], num_cols);
+      outrow1 = J_FORGE_BIDI(_JSAMPLE *, output_rows1[output_row], num_cols);
+      outrow2 = J_FORGE_BIDI(_JSAMPLE *, output_rows2[output_row], num_cols);
+      J_UNSAFE_END;
+      input_row++;
       output_row++;
       for (col = 0; col < num_cols; col++) {
-        outptr0[col] = *inptr++;
-        outptr1[col] = *inptr++;
-        outptr2[col] = *inptr++;
+        outrow0[col] = inrow[col * 3];
+        outrow1[col] = inrow[col * 3 + 1];
+        outrow2[col] = inrow[col * 3 + 2];
       }
     }
   } else if (nc == 4) {
     while (--num_rows >= 0) {
-      inptr = *input_buf++;
-      outptr0 = output_buf[0][output_row];
-      outptr1 = output_buf[1][output_row];
-      outptr2 = output_buf[2][output_row];
-      outptr3 = output_buf[3][output_row];
+      J_UNSAFE_BEGIN
+      inrow = J_FORGE_BIDI(_JSAMPLE *, input_rows[input_row], num_cols * 4);
+      output_rows0 = J_FORGE_BIDI(_JSAMPROW *, output_planes[0], output_row + 1);
+      output_rows1 = J_FORGE_BIDI(_JSAMPROW *, output_planes[1], output_row + 1);
+      output_rows2 = J_FORGE_BIDI(_JSAMPROW *, output_planes[2], output_row + 1);
+      output_rows3 = J_FORGE_BIDI(_JSAMPROW *, output_planes[3], output_row + 1);
+      outrow0 = J_FORGE_BIDI(_JSAMPLE *, output_rows0[output_row], num_cols);
+      outrow1 = J_FORGE_BIDI(_JSAMPLE *, output_rows1[output_row], num_cols);
+      outrow2 = J_FORGE_BIDI(_JSAMPLE *, output_rows2[output_row], num_cols);
+      outrow3 = J_FORGE_BIDI(_JSAMPLE *, output_rows3[output_row], num_cols);
+      J_UNSAFE_END;
+      input_row++;
       output_row++;
       for (col = 0; col < num_cols; col++) {
-        outptr0[col] = *inptr++;
-        outptr1[col] = *inptr++;
-        outptr2[col] = *inptr++;
-        outptr3[col] = *inptr++;
+        outrow0[col] = inrow[col * 4];
+        outrow1[col] = inrow[col * 4 + 1];
+        outrow2[col] = inrow[col * 4 + 2];
+        outrow3[col] = inrow[col * 4 + 3];
       }
     }
   } else {
     while (--num_rows >= 0) {
       /* It seems fastest to make a separate pass for each component. */
       for (ci = 0; ci < nc; ci++) {
-        inptr = *input_buf;
-        outptr = output_buf[ci][output_row];
+        jccolor_rows_view output_rows;
+        jccolor_samples_view outrow;
+        J_UNSAFE_BEGIN
+        inrow = J_FORGE_BIDI(_JSAMPLE *, input_rows[input_row],
+                             num_cols * (JDIMENSION)nc);
+        output_rows = J_FORGE_BIDI(_JSAMPROW *, output_planes[ci],
+                                   output_row + 1);
+        outrow = J_FORGE_BIDI(_JSAMPLE *, output_rows[output_row], num_cols);
+        J_UNSAFE_END;
         for (col = 0; col < num_cols; col++) {
-          outptr[col] = inptr[ci];
-          inptr += nc;
+          outrow[col] = inrow[col * (JDIMENSION)nc + (JDIMENSION)ci];
         }
       }
-      input_buf++;
+      input_row++;
       output_row++;
     }
   }
@@ -434,10 +565,9 @@ _jinit_color_converter(j_compress_ptr cinfo)
       ERREXIT1(cinfo, JERR_BAD_PRECISION, cinfo->data_precision);
   }
 
-  cconvert = (my_cconvert_ptr)
-    (*cinfo->mem->alloc_small) ((j_common_ptr)cinfo, JPOOL_IMAGE,
-                                sizeof(my_color_converter));
-  cinfo->cconvert = (struct jpeg_color_converter *)cconvert;
+  cconvert = jccolor_converter_from_void
+    (jccolor_alloc(cinfo, sizeof(my_color_converter)));
+  cinfo->cconvert = jccolor_pub(cconvert);
   /* set start_pass to null method until we find out differently */
   cconvert->pub.start_pass = null_method;
 
@@ -496,7 +626,7 @@ _jinit_color_converter(j_compress_ptr cinfo)
     if (cinfo->in_color_space == JCS_GRAYSCALE)
       cconvert->pub._color_convert = grayscale_convert;
     else if (IsExtRGB(cinfo->in_color_space)) {
-#ifdef WITH_SIMD
+#if J_SIMD_ENABLED
       if (jsimd_set_rgb_gray(cinfo))
         cconvert->pub._color_convert = jsimd_color_convert;
       else
@@ -588,7 +718,7 @@ _jinit_color_converter(j_compress_ptr cinfo)
     if (cinfo->num_components != 3)
       ERREXIT(cinfo, JERR_BAD_J_COLORSPACE);
     if (IsExtRGB(cinfo->in_color_space)) {
-#ifdef WITH_SIMD
+#if J_SIMD_ENABLED
       if (jsimd_set_rgb_ycc(cinfo))
         cconvert->pub._color_convert = jsimd_color_convert;
       else

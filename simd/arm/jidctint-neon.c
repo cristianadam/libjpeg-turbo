@@ -83,9 +83,11 @@ ALIGN(16) static const int16_t jsimd_idct_islow_neon_consts[] = {
 };
 
 
-/* Forward declaration of regular and sparse IDCT helper functions */
+/* Forward declaration of regular and sparse IDCT helper functions.
+ * Workspace cursors refer to the 32-element int16_t arrays in the caller;
+ * pass2 output cursors refer to the caller's output rows at buf_offset. */
 
-static INLINE void jsimd_idct_islow_pass1_regular(int16x4_t row0,
+J_SIMD_UNSAFE static INLINE void jsimd_idct_islow_pass1_regular(int16x4_t row0,
                                                   int16x4_t row1,
                                                   int16x4_t row2,
                                                   int16x4_t row3,
@@ -101,10 +103,10 @@ static INLINE void jsimd_idct_islow_pass1_regular(int16x4_t row0,
                                                   int16x4_t quant_row5,
                                                   int16x4_t quant_row6,
                                                   int16x4_t quant_row7,
-                                                  int16_t *workspace_1,
-                                                  int16_t *workspace_2);
+                                                  jsimd_s16 workspace_1,
+                                                  jsimd_s16 workspace_2);
 
-static INLINE void jsimd_idct_islow_pass1_sparse(int16x4_t row0,
+J_SIMD_UNSAFE static INLINE void jsimd_idct_islow_pass1_sparse(int16x4_t row0,
                                                  int16x4_t row1,
                                                  int16x4_t row2,
                                                  int16x4_t row3,
@@ -112,16 +114,16 @@ static INLINE void jsimd_idct_islow_pass1_sparse(int16x4_t row0,
                                                  int16x4_t quant_row1,
                                                  int16x4_t quant_row2,
                                                  int16x4_t quant_row3,
-                                                 int16_t *workspace_1,
-                                                 int16_t *workspace_2);
+                                                 jsimd_s16 workspace_1,
+                                                 jsimd_s16 workspace_2);
 
-static INLINE void jsimd_idct_islow_pass2_regular(int16_t *workspace,
-                                                  JSAMPARRAY output_buf,
+J_SIMD_UNSAFE static INLINE void jsimd_idct_islow_pass2_regular(jsimd_s16 workspace,
+                                                  jsimd_rows output_buf,
                                                   JDIMENSION output_col,
                                                   unsigned buf_offset);
 
-static INLINE void jsimd_idct_islow_pass2_sparse(int16_t *workspace,
-                                                 JSAMPARRAY output_buf,
+J_SIMD_UNSAFE static INLINE void jsimd_idct_islow_pass2_sparse(jsimd_s16 workspace,
+                                                 jsimd_rows output_buf,
                                                  JDIMENSION output_col,
                                                  unsigned buf_offset);
 
@@ -178,12 +180,16 @@ static INLINE void jsimd_idct_islow_pass2_sparse(int16_t *workspace,
  * block during the first pass becomes rows 4-7 during the second pass.)
  */
 
-HIDDEN void
-jsimd_idct_islow_neon(void *dct_table, JCOEFPTR coef_block,
-                      JSAMPARRAY output_buf, JDIMENSION output_col)
+HIDDEN J_SIMD_UNSAFE void
+jsimd_idct_islow_neon(void *dct_table_arg, JCOEFPTR coef_block_arg,
+                      JSAMPARRAY output_buf_arg, JDIMENSION output_col)
 {
-  ISLOW_MULT_TYPE *quantptr = dct_table;
+  /* The core supplies a coefficient block, quantizer, and 8x8 output. */
+  jsimd_coef coef_block = coef_block_arg;
+  jsimd_rows output_buf = (jsimd_rows)(void *)output_buf_arg;
+  jsimd_s16 quantptr = (jsimd_s16)dct_table_arg;
 
+  /* Each workspace array has 8 * DCTSIZE / 2 int16_t elements. */
   int16_t workspace_l[8 * DCTSIZE / 2];
   int16_t workspace_r[8 * DCTSIZE / 2];
 
@@ -327,7 +333,7 @@ jsimd_idct_islow_neon(void *dct_table, JCOEFPTR coef_block,
  * found in jidctint.c.  Algorithmic changes made here are documented inline.
  */
 
-static INLINE void jsimd_idct_islow_pass1_regular(int16x4_t row0,
+J_SIMD_UNSAFE static INLINE void jsimd_idct_islow_pass1_regular(int16x4_t row0,
                                                   int16x4_t row1,
                                                   int16x4_t row2,
                                                   int16x4_t row3,
@@ -343,8 +349,8 @@ static INLINE void jsimd_idct_islow_pass1_regular(int16x4_t row0,
                                                   int16x4_t quant_row5,
                                                   int16x4_t quant_row6,
                                                   int16x4_t quant_row7,
-                                                  int16_t *workspace_1,
-                                                  int16_t *workspace_2)
+                                                  jsimd_s16 workspace_1,
+                                                  jsimd_s16 workspace_2)
 {
   /* Load constants for IDCT computation. */
 #ifdef HAVE_VLD1_S16_X3
@@ -462,7 +468,7 @@ static INLINE void jsimd_idct_islow_pass1_regular(int16x4_t row0,
  * 0.  This simplifies the IDCT calculation, accelerating overall performance.
  */
 
-static INLINE void jsimd_idct_islow_pass1_sparse(int16x4_t row0,
+J_SIMD_UNSAFE static INLINE void jsimd_idct_islow_pass1_sparse(int16x4_t row0,
                                                  int16x4_t row1,
                                                  int16x4_t row2,
                                                  int16x4_t row3,
@@ -470,8 +476,8 @@ static INLINE void jsimd_idct_islow_pass1_sparse(int16x4_t row0,
                                                  int16x4_t quant_row1,
                                                  int16x4_t quant_row2,
                                                  int16x4_t quant_row3,
-                                                 int16_t *workspace_1,
-                                                 int16_t *workspace_2)
+                                                 jsimd_s16 workspace_1,
+                                                 jsimd_s16 workspace_2)
 {
   /* Load constants for IDCT computation. */
 #ifdef HAVE_VLD1_S16_X3
@@ -552,8 +558,8 @@ static INLINE void jsimd_idct_islow_pass1_sparse(int16x4_t row0,
  * inline.
  */
 
-static INLINE void jsimd_idct_islow_pass2_regular(int16_t *workspace,
-                                                  JSAMPARRAY output_buf,
+J_SIMD_UNSAFE static INLINE void jsimd_idct_islow_pass2_regular(jsimd_s16 workspace,
+                                                  jsimd_rows output_buf,
                                                   JDIMENSION output_col,
                                                   unsigned buf_offset)
 {
@@ -679,10 +685,10 @@ static INLINE void jsimd_idct_islow_pass2_regular(int16_t *workspace,
     vreinterpret_u16_u8(cols_45_67.val[1])
   } };
 
-  JSAMPROW outptr0 = output_buf[buf_offset + 0] + output_col;
-  JSAMPROW outptr1 = output_buf[buf_offset + 1] + output_col;
-  JSAMPROW outptr2 = output_buf[buf_offset + 2] + output_col;
-  JSAMPROW outptr3 = output_buf[buf_offset + 3] + output_col;
+  jsimd_row outptr0 = output_buf[buf_offset + 0] + output_col;
+  jsimd_row outptr1 = output_buf[buf_offset + 1] + output_col;
+  jsimd_row outptr2 = output_buf[buf_offset + 2] + output_col;
+  jsimd_row outptr3 = output_buf[buf_offset + 3] + output_col;
   /* VST4 of 16-bit elements completes the transpose. */
   vst4_lane_u16((uint16_t *)outptr0, cols_01_23_45_67, 0);
   vst4_lane_u16((uint16_t *)outptr1, cols_01_23_45_67, 1);
@@ -699,8 +705,8 @@ static INLINE void jsimd_idct_islow_pass2_regular(int16_t *workspace,
  * accelerating overall performance.
  */
 
-static INLINE void jsimd_idct_islow_pass2_sparse(int16_t *workspace,
-                                                 JSAMPARRAY output_buf,
+J_SIMD_UNSAFE static INLINE void jsimd_idct_islow_pass2_sparse(jsimd_s16 workspace,
+                                                 jsimd_rows output_buf,
                                                  JDIMENSION output_col,
                                                  unsigned buf_offset)
 {
@@ -782,10 +788,10 @@ static INLINE void jsimd_idct_islow_pass2_sparse(int16_t *workspace,
     vreinterpret_u16_u8(cols_45_67.val[1])
   } };
 
-  JSAMPROW outptr0 = output_buf[buf_offset + 0] + output_col;
-  JSAMPROW outptr1 = output_buf[buf_offset + 1] + output_col;
-  JSAMPROW outptr2 = output_buf[buf_offset + 2] + output_col;
-  JSAMPROW outptr3 = output_buf[buf_offset + 3] + output_col;
+  jsimd_row outptr0 = output_buf[buf_offset + 0] + output_col;
+  jsimd_row outptr1 = output_buf[buf_offset + 1] + output_col;
+  jsimd_row outptr2 = output_buf[buf_offset + 2] + output_col;
+  jsimd_row outptr3 = output_buf[buf_offset + 3] + output_col;
   /* VST4 of 16-bit elements completes the transpose. */
   vst4_lane_u16((uint16_t *)outptr0, cols_01_23_45_67, 0);
   vst4_lane_u16((uint16_t *)outptr1, cols_01_23_45_67, 1);

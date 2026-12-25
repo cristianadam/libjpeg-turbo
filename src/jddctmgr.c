@@ -24,10 +24,50 @@
 #include "jinclude.h"
 #include "jpeglib.h"
 #include "jdct.h"               /* Private declarations for DCT subsystem */
-#ifdef WITH_SIMD
+#if J_SIMD_ENABLED
 #include "../simd/jsimddct.h"
 #endif
 #include "jpegapicomp.h"
+
+/* The common record is the ABI prefix of jpeg_decompress_struct. */
+J_UNSAFE static INLINE j_common_ptr
+jddctmgr_common(j_decompress_ptr cinfo)
+{
+  return (j_common_ptr)cinfo;
+}
+
+static INLINE struct jpeg_memory_mgr *
+jddctmgr_mem(j_decompress_ptr cinfo)
+{
+  if (cinfo->mem == NULL)
+    J_SAFE_ABORT();
+  return cinfo->mem;
+}
+
+#ifdef __SAFE_C__
+typedef jpeg_component_info * __bidi_indexable jddctmgr_component_view;
+#else
+typedef jpeg_component_info *jddctmgr_component_view;
+#endif
+
+J_UNSAFE static INLINE jddctmgr_component_view
+jddctmgr_components(j_decompress_ptr cinfo)
+{
+  if (cinfo->comp_info == NULL || cinfo->num_components <= 0)
+    J_SAFE_ABORT();
+  return J_FORGE_BIDI(jpeg_component_info *, cinfo->comp_info,
+                      (size_t)cinfo->num_components);
+}
+
+#undef ERREXIT
+#define ERREXIT(cinfo, code) \
+  ((cinfo)->err->msg_code = (code), \
+   (*(cinfo)->err->error_exit) (jddctmgr_common(cinfo)))
+#undef ERREXIT1
+#define ERREXIT1(cinfo, code, p1) \
+  ((cinfo)->err->msg_code = (code), \
+   (cinfo)->err->msg_parm.i[0] = (p1), \
+   (*(cinfo)->err->error_exit) (jddctmgr_common(cinfo)))
 
 
 #if defined(DCT_ISLOW_SUPPORTED) || defined(DCT_IFAST_SUPPORTED) || \
@@ -65,6 +105,19 @@ typedef struct {
 
 typedef my_idct_controller *my_idct_ptr;
 
+/* Private and public IDCT controllers share an ABI prefix. */
+J_UNSAFE static INLINE my_idct_ptr
+jddctmgr_idct(struct jpeg_inverse_dct *p)
+{
+  return (my_idct_ptr)p;
+}
+
+J_UNSAFE static INLINE my_idct_ptr
+jddctmgr_idct_from_void(void *p)
+{
+  return (my_idct_ptr)p;
+}
+
 
 /* Allocated multiplier tables: big enough for any supported variant */
 
@@ -77,6 +130,41 @@ typedef union {
   FLOAT_MULT_TYPE float_array[DCTSIZE2];
 #endif
 } multiplier_table;
+
+#ifdef __SAFE_C__
+typedef multiplier_table * __bidi_indexable jddctmgr_table_view;
+#else
+typedef multiplier_table *jddctmgr_table_view;
+#endif
+
+/* Each component owns one multiplier_table allocation. */
+J_UNSAFE static INLINE jddctmgr_table_view
+jddctmgr_table(void *p)
+{
+#ifdef __SAFE_C__
+  void * __bidi_indexable view;
+#else
+  void *view;
+#endif
+  if (p == NULL)
+    J_SAFE_ABORT();
+  view = J_FORGE_BYTES(void *, p, sizeof(multiplier_table));
+  return (jddctmgr_table_view)view;
+}
+
+J_UNSAFE static INLINE void
+jddctmgr_zero_table(void *p)
+{
+#ifdef __SAFE_C__
+  void * __bidi_indexable view;
+#else
+  void *view;
+#endif
+  if (p == NULL)
+    J_SAFE_ABORT();
+  view = J_FORGE_BYTES(void *, p, sizeof(multiplier_table));
+  memset(view, 0, sizeof(multiplier_table));
+}
 
 
 /* The current scaled-IDCT routines require ISLOW-style multiplier tables,
@@ -100,15 +188,18 @@ typedef union {
 METHODDEF(void)
 start_pass(j_decompress_ptr cinfo)
 {
-  my_idct_ptr idct = (my_idct_ptr)cinfo->idct;
+  my_idct_ptr idct = jddctmgr_idct(cinfo->idct);
   int ci, i;
   jpeg_component_info *compptr;
   int method = 0;
   _inverse_DCT_method_ptr method_ptr = NULL;
   JQUANT_TBL *qtbl;
+  jddctmgr_component_view components;
+  jddctmgr_table_view table;
 
-  for (ci = 0, compptr = cinfo->comp_info; ci < cinfo->num_components;
-       ci++, compptr++) {
+  components = jddctmgr_components(cinfo);
+  for (ci = 0; ci < cinfo->num_components; ci++) {
+    compptr = &components[ci];
     /* Select the proper IDCT routine for this component's scaling */
     switch (compptr->_DCT_scaled_size) {
 #ifdef IDCT_SCALING_SUPPORTED
@@ -117,7 +208,7 @@ start_pass(j_decompress_ptr cinfo)
       method = JDCT_ISLOW;      /* jidctred uses islow-style table */
       break;
     case 2:
-#ifdef WITH_SIMD
+#if J_SIMD_ENABLED
       if (jsimd_set_idct_2x2(cinfo))
         method_ptr = jsimd_idct_2x2;
       else
@@ -130,7 +221,7 @@ start_pass(j_decompress_ptr cinfo)
       method = JDCT_ISLOW;      /* jidctint uses islow-style table */
       break;
     case 4:
-#ifdef WITH_SIMD
+#if J_SIMD_ENABLED
       if (jsimd_set_idct_4x4(cinfo))
         method_ptr = jsimd_idct_4x4;
       else
@@ -155,7 +246,7 @@ start_pass(j_decompress_ptr cinfo)
       switch (cinfo->dct_method) {
 #ifdef DCT_ISLOW_SUPPORTED
       case JDCT_ISLOW:
-#ifdef WITH_SIMD
+#if J_SIMD_ENABLED
         if (jsimd_set_idct_islow(cinfo))
           method_ptr = jsimd_idct_islow;
         else
@@ -166,7 +257,7 @@ start_pass(j_decompress_ptr cinfo)
 #endif
 #ifdef DCT_IFAST_SUPPORTED
       case JDCT_IFAST:
-#ifdef WITH_SIMD
+#if J_SIMD_ENABLED
         if (jsimd_set_idct_ifast(cinfo))
           method_ptr = jsimd_idct_ifast;
         else
@@ -177,7 +268,7 @@ start_pass(j_decompress_ptr cinfo)
 #endif
 #ifdef DCT_FLOAT_SUPPORTED
       case JDCT_FLOAT:
-#ifdef WITH_SIMD
+#if J_SIMD_ENABLED
         if (jsimd_set_idct_float(cinfo))
           method_ptr = jsimd_idct_float;
         else
@@ -229,6 +320,8 @@ start_pass(j_decompress_ptr cinfo)
       ERREXIT1(cinfo, JERR_BAD_DCTSIZE, compptr->_DCT_scaled_size);
       break;
     }
+    if (method_ptr == NULL)
+      J_SAFE_ABORT();
     idct->pub._inverse_DCT[ci] = method_ptr;
     /* Create multiplier table from quant table.
      * However, we can skip this if the component is uninteresting
@@ -243,6 +336,7 @@ start_pass(j_decompress_ptr cinfo)
     if (qtbl == NULL)           /* happens if no data yet for component */
       continue;
     idct->cur_method[ci] = method;
+    table = jddctmgr_table(compptr->dct_table);
     switch (method) {
 #ifdef PROVIDE_ISLOW_TABLES
     case JDCT_ISLOW:
@@ -250,9 +344,8 @@ start_pass(j_decompress_ptr cinfo)
         /* For LL&M IDCT method, multipliers are equal to raw quantization
          * coefficients, but are stored as ints to ensure access efficiency.
          */
-        ISLOW_MULT_TYPE *ismtbl = (ISLOW_MULT_TYPE *)compptr->dct_table;
         for (i = 0; i < DCTSIZE2; i++) {
-          ismtbl[i] = (ISLOW_MULT_TYPE)qtbl->quantval[i];
+          table->islow_array[i] = (ISLOW_MULT_TYPE)qtbl->quantval[i];
         }
       }
       break;
@@ -267,7 +360,6 @@ start_pass(j_decompress_ptr cinfo)
          * For integer operation, the multiplier table is to be scaled by
          * IFAST_SCALE_BITS.
          */
-        IFAST_MULT_TYPE *ifmtbl = (IFAST_MULT_TYPE *)compptr->dct_table;
 #define CONST_BITS  14
         static const INT16 aanscales[DCTSIZE2] = {
           /* precomputed values scaled up by 14 bits */
@@ -283,7 +375,7 @@ start_pass(j_decompress_ptr cinfo)
         SHIFT_TEMPS
 
         for (i = 0; i < DCTSIZE2; i++) {
-          ifmtbl[i] = (IFAST_MULT_TYPE)
+          table->ifast_array[i] = (IFAST_MULT_TYPE)
             DESCALE(MULTIPLY16V16((JLONG)qtbl->quantval[i],
                                   (JLONG)aanscales[i]),
                     CONST_BITS - IFAST_SCALE_BITS);
@@ -299,7 +391,6 @@ start_pass(j_decompress_ptr cinfo)
          *   scalefactor[0] = 1
          *   scalefactor[k] = cos(k*PI/16) * sqrt(2)    for k=1..7
          */
-        FLOAT_MULT_TYPE *fmtbl = (FLOAT_MULT_TYPE *)compptr->dct_table;
         int row, col;
         static const double aanscalefactor[DCTSIZE] = {
           1.0, 1.387039845, 1.306562965, 1.175875602,
@@ -309,7 +400,7 @@ start_pass(j_decompress_ptr cinfo)
         i = 0;
         for (row = 0; row < DCTSIZE; row++) {
           for (col = 0; col < DCTSIZE; col++) {
-            fmtbl[i] = (FLOAT_MULT_TYPE)
+            table->float_array[i] = (FLOAT_MULT_TYPE)
               ((double)qtbl->quantval[i] *
                aanscalefactor[row] * aanscalefactor[col]);
             i++;
@@ -336,23 +427,25 @@ _jinit_inverse_dct(j_decompress_ptr cinfo)
   my_idct_ptr idct;
   int ci;
   jpeg_component_info *compptr;
+  jddctmgr_component_view components;
 
   if (cinfo->data_precision != BITS_IN_JSAMPLE)
     ERREXIT1(cinfo, JERR_BAD_PRECISION, cinfo->data_precision);
 
-  idct = (my_idct_ptr)
-    (*cinfo->mem->alloc_small) ((j_common_ptr)cinfo, JPOOL_IMAGE,
-                                sizeof(my_idct_controller));
-  cinfo->idct = (struct jpeg_inverse_dct *)idct;
+  idct = jddctmgr_idct_from_void
+    ((*jddctmgr_mem(cinfo)->alloc_small) (jddctmgr_common(cinfo), JPOOL_IMAGE,
+                                           sizeof(my_idct_controller)));
+  cinfo->idct = &idct->pub;
   idct->pub.start_pass = start_pass;
 
-  for (ci = 0, compptr = cinfo->comp_info; ci < cinfo->num_components;
-       ci++, compptr++) {
+  components = jddctmgr_components(cinfo);
+  for (ci = 0; ci < cinfo->num_components; ci++) {
+    compptr = &components[ci];
     /* Allocate and pre-zero a multiplier table for each component */
     compptr->dct_table =
-      (*cinfo->mem->alloc_small) ((j_common_ptr)cinfo, JPOOL_IMAGE,
+      (*jddctmgr_mem(cinfo)->alloc_small) (jddctmgr_common(cinfo), JPOOL_IMAGE,
                                   sizeof(multiplier_table));
-    memset(compptr->dct_table, 0, sizeof(multiplier_table));
+    jddctmgr_zero_table(compptr->dct_table);
     /* Mark multiplier table not yet set up for any method */
     idct->cur_method[ci] = -1;
   }

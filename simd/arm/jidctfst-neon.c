@@ -54,11 +54,14 @@ ALIGN(16) static const int16_t jsimd_idct_ifast_neon_consts[] = {
   F_0_082, F_0_414, F_0_847, F_0_613
 };
 
-HIDDEN void
-jsimd_idct_ifast_neon(void *dct_table, JCOEFPTR coef_block,
-                      JSAMPARRAY output_buf, JDIMENSION output_col)
+HIDDEN J_SIMD_UNSAFE void
+jsimd_idct_ifast_neon(void *dct_table_arg, JCOEFPTR coef_block_arg,
+                      JSAMPARRAY output_buf_arg, JDIMENSION output_col)
 {
-  IFAST_MULT_TYPE *quantptr = dct_table;
+  /* The core supplies a coefficient block, quantizer, and 8x8 output. */
+  jsimd_coef coef_block = coef_block_arg;
+  jsimd_rows output_buf = (jsimd_rows)(void *)output_buf_arg;
+  jsimd_s16 quantptr = (jsimd_s16)dct_table_arg;
 
   /* Load DCT coefficients. */
   int16x8_t row0 = vld1q_s16(coef_block + 0 * DCTSIZE);
@@ -446,14 +449,14 @@ jsimd_idct_ifast_neon(void *dct_table, JCOEFPTR coef_block,
   uint8x16_t rows_26 = vreinterpretq_u8_u16(rows_0426.val[1]);
   uint8x16_t rows_37 = vreinterpretq_u8_u16(rows_1537.val[1]);
 
-  JSAMPROW outptr0 = output_buf[0] + output_col;
-  JSAMPROW outptr1 = output_buf[1] + output_col;
-  JSAMPROW outptr2 = output_buf[2] + output_col;
-  JSAMPROW outptr3 = output_buf[3] + output_col;
-  JSAMPROW outptr4 = output_buf[4] + output_col;
-  JSAMPROW outptr5 = output_buf[5] + output_col;
-  JSAMPROW outptr6 = output_buf[6] + output_col;
-  JSAMPROW outptr7 = output_buf[7] + output_col;
+  jsimd_row outptr0 = output_buf[0] + output_col;
+  jsimd_row outptr1 = output_buf[1] + output_col;
+  jsimd_row outptr2 = output_buf[2] + output_col;
+  jsimd_row outptr3 = output_buf[3] + output_col;
+  jsimd_row outptr4 = output_buf[4] + output_col;
+  jsimd_row outptr5 = output_buf[5] + output_col;
+  jsimd_row outptr6 = output_buf[6] + output_col;
+  jsimd_row outptr7 = output_buf[7] + output_col;
 
   /* Store DCT block to memory. */
   vst1q_lane_u64((uint64_t *)outptr0, vreinterpretq_u64_u8(rows_04), 0);

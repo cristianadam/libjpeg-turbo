@@ -48,12 +48,81 @@ typedef struct {
 
   unsigned char **outbuffer;    /* target buffer */
   unsigned long *outsize;
-  unsigned char *newbuffer;     /* newly allocated buffer */
+  unsigned char *J_NULLABLE newbuffer; /* newly allocated buffer */
   JOCTET *buffer;               /* start of buffer */
   size_t bufsize;
 } my_mem_destination_mgr;
 
 typedef my_mem_destination_mgr *my_mem_dest_ptr;
+
+/* Isolate the common/private structure and allocator cast boundaries. */
+J_UNSAFE static INLINE j_common_ptr
+jdatadst_common(j_compress_ptr cinfo)
+{
+  return (j_common_ptr)cinfo;
+}
+
+J_UNSAFE static INLINE my_dest_ptr
+jdatadst_dest(struct jpeg_destination_mgr *p)
+{
+  return (my_dest_ptr)p;
+}
+
+J_UNSAFE static INLINE my_mem_dest_ptr
+jdatadst_mem_dest(struct jpeg_destination_mgr *p)
+{
+  return (my_mem_dest_ptr)p;
+}
+
+J_UNSAFE static INLINE struct jpeg_destination_mgr *
+jdatadst_dest_pub(void *p)
+{
+  return (struct jpeg_destination_mgr *)p;
+}
+
+J_UNSAFE static INLINE JOCTET *
+jdatadst_bytes(void *p)
+{
+  return (JOCTET *)p;
+}
+
+J_UNSAFE static INLINE JOCTET *J_NULLABLE
+jdatadst_malloc_bytes(void *J_NULLABLE p)
+{
+  return (JOCTET *)p;
+}
+
+static INLINE struct jpeg_memory_mgr *
+jdatadst_mem(j_compress_ptr cinfo)
+{
+  if (cinfo->mem == NULL)
+    J_SAFE_ABORT();
+  return cinfo->mem;
+}
+
+/* Advance a newly allocated output cursor within its allocation. */
+J_UNSAFE static INLINE JOCTET *
+jdatadst_advance(JOCTET *p, size_t offset, size_t count)
+{
+#ifdef __SAFE_C__
+  JOCTET * __bidi_indexable view;
+#else
+  JOCTET *view;
+#endif
+  view = J_FORGE_BYTES(JOCTET *, p, count);
+  p = J_FORGE_SINGLE(JOCTET *, view + offset);
+  return p;
+}
+
+#undef ERREXIT
+#define ERREXIT(cinfo, code) \
+  ((cinfo)->err->msg_code = (code), \
+   (*(cinfo)->err->error_exit) (jdatadst_common(cinfo)))
+#undef ERREXIT1
+#define ERREXIT1(cinfo, code, p1) \
+  ((cinfo)->err->msg_code = (code), \
+   (cinfo)->err->msg_parm.i[0] = (p1), \
+   (*(cinfo)->err->error_exit) (jdatadst_common(cinfo)))
 
 
 /*
@@ -64,12 +133,18 @@ typedef my_mem_destination_mgr *my_mem_dest_ptr;
 METHODDEF(void)
 init_destination(j_compress_ptr cinfo)
 {
-  my_dest_ptr dest = (my_dest_ptr)cinfo->dest;
+  my_dest_ptr dest;
+
+  if (cinfo->dest == NULL)
+    J_SAFE_ABORT();
+  dest = jdatadst_dest(cinfo->dest);
 
   /* Allocate the output buffer --- it will be released when done with image */
-  dest->buffer = (JOCTET *)
-    (*cinfo->mem->alloc_small) ((j_common_ptr)cinfo, JPOOL_IMAGE,
-                                OUTPUT_BUF_SIZE * sizeof(JOCTET));
+  dest->buffer = jdatadst_bytes
+    ((*jdatadst_mem(cinfo)->alloc_small) (jdatadst_common(cinfo), JPOOL_IMAGE,
+                                          OUTPUT_BUF_SIZE * sizeof(JOCTET)));
+  if (dest->buffer == NULL)
+    J_SAFE_ABORT();
 
   dest->pub.next_output_byte = dest->buffer;
   dest->pub.free_in_buffer = OUTPUT_BUF_SIZE;
@@ -108,9 +183,20 @@ init_mem_destination(j_compress_ptr cinfo)
 METHODDEF(boolean)
 empty_output_buffer(j_compress_ptr cinfo)
 {
-  my_dest_ptr dest = (my_dest_ptr)cinfo->dest;
+#ifdef __SAFE_C__
+  JOCTET * __bidi_indexable buffer_view;
+#else
+  JOCTET *buffer_view;
+#endif
+  my_dest_ptr dest;
 
-  if (fwrite(dest->buffer, 1, OUTPUT_BUF_SIZE, dest->outfile) !=
+  if (cinfo->dest == NULL)
+    J_SAFE_ABORT();
+  dest = jdatadst_dest(cinfo->dest);
+  J_UNSAFE_BEGIN
+  buffer_view = J_FORGE_BYTES(JOCTET *, dest->buffer, OUTPUT_BUF_SIZE);
+  J_UNSAFE_END;
+  if (fwrite(buffer_view, 1, OUTPUT_BUF_SIZE, dest->outfile) !=
       (size_t)OUTPUT_BUF_SIZE)
     ERREXIT(cinfo, JERR_FILE_WRITE);
 
@@ -124,8 +210,19 @@ METHODDEF(boolean)
 empty_mem_output_buffer(j_compress_ptr cinfo)
 {
   size_t nextsize;
+#ifdef __SAFE_C__
+  JOCTET * __bidi_indexable next_view;
+  JOCTET * __bidi_indexable old_view;
+#else
+  JOCTET *next_view;
+  JOCTET *old_view;
+#endif
   JOCTET *nextbuffer;
-  my_mem_dest_ptr dest = (my_mem_dest_ptr)cinfo->dest;
+  my_mem_dest_ptr dest;
+
+  if (cinfo->dest == NULL)
+    J_SAFE_ABORT();
+  dest = jdatadst_mem_dest(cinfo->dest);
 
   /* Try to allocate new buffer with double size
    *
@@ -138,20 +235,31 @@ empty_mem_output_buffer(j_compress_ptr cinfo)
    * purpose of this code is to shut up automated code analysis tools.
    */
   if (dest->bufsize > SIZE_MAX / 2)
-    ERREXIT1(cinfo, JERR_OUT_OF_MEMORY, 13);
+    {
+      ERREXIT1(cinfo, JERR_OUT_OF_MEMORY, 13);
+      return FALSE;
+    }
   nextsize = dest->bufsize * 2;
-  nextbuffer = (JOCTET *)malloc(nextsize);
+  nextbuffer = jdatadst_malloc_bytes(malloc(nextsize));
 
   if (nextbuffer == NULL)
-    ERREXIT1(cinfo, JERR_OUT_OF_MEMORY, 12);
+    {
+      ERREXIT1(cinfo, JERR_OUT_OF_MEMORY, 12);
+      return FALSE;
+    }
 
-  memcpy(nextbuffer, dest->buffer, dest->bufsize);
+  J_UNSAFE_BEGIN
+  next_view = J_FORGE_BYTES(JOCTET *, nextbuffer, nextsize);
+  old_view = J_FORGE_BYTES(JOCTET *, dest->buffer, dest->bufsize);
+  J_UNSAFE_END;
+  memcpy(next_view, old_view, dest->bufsize);
 
   free(dest->newbuffer);
 
   dest->newbuffer = nextbuffer;
 
-  dest->pub.next_output_byte = nextbuffer + dest->bufsize;
+  dest->pub.next_output_byte = jdatadst_advance(nextbuffer, dest->bufsize,
+                                                 nextsize);
   dest->pub.free_in_buffer = dest->bufsize;
 
   dest->buffer = nextbuffer;
@@ -173,12 +281,25 @@ empty_mem_output_buffer(j_compress_ptr cinfo)
 METHODDEF(void)
 term_destination(j_compress_ptr cinfo)
 {
-  my_dest_ptr dest = (my_dest_ptr)cinfo->dest;
-  size_t datacount = OUTPUT_BUF_SIZE - dest->pub.free_in_buffer;
+#ifdef __SAFE_C__
+  JOCTET * __bidi_indexable buffer_view;
+#else
+  JOCTET *buffer_view;
+#endif
+  my_dest_ptr dest;
+  size_t datacount;
+
+  if (cinfo->dest == NULL)
+    J_SAFE_ABORT();
+  dest = jdatadst_dest(cinfo->dest);
+  datacount = OUTPUT_BUF_SIZE - dest->pub.free_in_buffer;
+  J_UNSAFE_BEGIN
+  buffer_view = J_FORGE_BYTES(JOCTET *, dest->buffer, OUTPUT_BUF_SIZE);
+  J_UNSAFE_END;
 
   /* Write any data remaining in the buffer */
   if (datacount > 0) {
-    if (fwrite(dest->buffer, 1, datacount, dest->outfile) != datacount)
+    if (fwrite(buffer_view, 1, datacount, dest->outfile) != datacount)
       ERREXIT(cinfo, JERR_FILE_WRITE);
   }
   fflush(dest->outfile);
@@ -199,7 +320,11 @@ term_destination(j_compress_ptr cinfo)
 METHODDEF(void)
 term_mem_destination(j_compress_ptr cinfo)
 {
-  my_mem_dest_ptr dest = (my_mem_dest_ptr)cinfo->dest;
+  my_mem_dest_ptr dest;
+
+  if (cinfo->dest == NULL)
+    J_SAFE_ABORT();
+  dest = jdatadst_mem_dest(cinfo->dest);
 
   *dest->outbuffer = dest->buffer;
   *dest->outsize = (unsigned long)(dest->bufsize - dest->pub.free_in_buffer);
@@ -221,9 +346,10 @@ jpeg_stdio_dest(j_compress_ptr cinfo, FILE *outfile)
    * can be written to the same file without re-executing jpeg_stdio_dest.
    */
   if (cinfo->dest == NULL) {    /* first time for this JPEG object? */
-    cinfo->dest = (struct jpeg_destination_mgr *)
-      (*cinfo->mem->alloc_small) ((j_common_ptr)cinfo, JPOOL_PERMANENT,
-                                  sizeof(my_destination_mgr));
+    cinfo->dest = jdatadst_dest_pub
+      ((*jdatadst_mem(cinfo)->alloc_small) (jdatadst_common(cinfo),
+                                            JPOOL_PERMANENT,
+                                            sizeof(my_destination_mgr)));
   } else if (cinfo->dest->init_destination != init_destination) {
     /* It is unsafe to reuse the existing destination manager unless it was
      * created by this function.  Otherwise, there is no guarantee that the
@@ -234,7 +360,9 @@ jpeg_stdio_dest(j_compress_ptr cinfo, FILE *outfile)
     ERREXIT(cinfo, JERR_BUFFER_SIZE);
   }
 
-  dest = (my_dest_ptr)cinfo->dest;
+  if (cinfo->dest == NULL)
+    J_SAFE_ABORT();
+  dest = jdatadst_dest(cinfo->dest);
   dest->pub.init_destination = init_destination;
   dest->pub.empty_output_buffer = empty_output_buffer;
   dest->pub.term_destination = term_destination;
@@ -269,9 +397,10 @@ jpeg_mem_dest(j_compress_ptr cinfo, unsigned char **outbuffer,
    * can be written to the same buffer without re-executing jpeg_mem_dest.
    */
   if (cinfo->dest == NULL) {    /* first time for this JPEG object? */
-    cinfo->dest = (struct jpeg_destination_mgr *)
-      (*cinfo->mem->alloc_small) ((j_common_ptr)cinfo, JPOOL_PERMANENT,
-                                  sizeof(my_mem_destination_mgr));
+    cinfo->dest = jdatadst_dest_pub
+      ((*jdatadst_mem(cinfo)->alloc_small) (jdatadst_common(cinfo),
+                                            JPOOL_PERMANENT,
+                                            sizeof(my_mem_destination_mgr)));
   } else if (cinfo->dest->init_destination != init_mem_destination) {
     /* It is unsafe to reuse the existing destination manager unless it was
      * created by this function.
@@ -279,7 +408,9 @@ jpeg_mem_dest(j_compress_ptr cinfo, unsigned char **outbuffer,
     ERREXIT(cinfo, JERR_BUFFER_SIZE);
   }
 
-  dest = (my_mem_dest_ptr)cinfo->dest;
+  if (cinfo->dest == NULL)
+    J_SAFE_ABORT();
+  dest = jdatadst_mem_dest(cinfo->dest);
   dest->pub.init_destination = init_mem_destination;
   dest->pub.empty_output_buffer = empty_mem_output_buffer;
   dest->pub.term_destination = term_mem_destination;
@@ -289,12 +420,18 @@ jpeg_mem_dest(j_compress_ptr cinfo, unsigned char **outbuffer,
 
   if (*outbuffer == NULL || *outsize == 0) {
     /* Allocate initial buffer */
-    dest->newbuffer = *outbuffer = (unsigned char *)malloc(OUTPUT_BUF_SIZE);
-    if (dest->newbuffer == NULL)
+    dest->newbuffer = jdatadst_malloc_bytes(malloc(OUTPUT_BUF_SIZE));
+    if (dest->newbuffer == NULL) {
       ERREXIT1(cinfo, JERR_OUT_OF_MEMORY, 10);
+      return;
+    }
+    *outbuffer = dest->newbuffer;
     *outsize = OUTPUT_BUF_SIZE;
   }
 
-  dest->pub.next_output_byte = dest->buffer = *outbuffer;
+  if (*outbuffer == NULL)
+    J_SAFE_ABORT();
+  dest->buffer = *outbuffer;
+  dest->pub.next_output_byte = dest->buffer;
   dest->pub.free_in_buffer = dest->bufsize = *outsize;
 }

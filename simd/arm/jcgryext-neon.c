@@ -36,19 +36,22 @@
  * This is the same computation as the RGB -> Y portion of RGB -> YCbCr.
  */
 
-HIDDEN void
+HIDDEN J_SIMD_UNSAFE void
 jsimd_rgb_gray_convert_neon(JDIMENSION image_width, JSAMPARRAY input_buf,
                             JSAMPIMAGE output_buf, JDIMENSION output_row,
                             int num_rows)
 {
-  JSAMPROW inptr;
-  JSAMPROW outptr;
+  /* image_width and the single output plane bound these trusted cursors. */
+  jsimd_rows input = (jsimd_rows)(void *)input_buf;
+  jsimd_image output = (jsimd_image)(void *)output_buf;
+  jsimd_row inptr;
+  jsimd_row outptr;
   /* Allocate temporary buffer for final (image_width % 16) pixels in row. */
   ALIGN(16) uint8_t tmp_buf[16 * RGB_PIXELSIZE];
 
   while (--num_rows >= 0) {
-    inptr = *input_buf++;
-    outptr = output_buf[0][output_row];
+    inptr = *input++;
+    outptr = output[0][output_row];
     output_row++;
 
     int cols_remaining = image_width;
@@ -59,7 +62,10 @@ jsimd_rgb_gray_convert_neon(JDIMENSION image_width, JSAMPARRAY input_buf,
        * buffer large enough to accommodate the vector load.
        */
       if (cols_remaining < 16) {
-        memcpy(tmp_buf, inptr, cols_remaining * RGB_PIXELSIZE);
+        memcpy(tmp_buf,
+               J_FORGE_BYTES(const void *, inptr,
+                             cols_remaining * RGB_PIXELSIZE),
+               cols_remaining * RGB_PIXELSIZE);
         inptr = tmp_buf;
       }
 

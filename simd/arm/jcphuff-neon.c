@@ -32,14 +32,20 @@
  * found in jcphuff.c.
  */
 
-HIDDEN void
-jsimd_encode_mcu_AC_first_prepare_neon(const JCOEF *block,
-                                       const int *jpeg_natural_order_start,
-                                       int Sl, int Al, UJCOEF *values,
-                                       size_t *zerobits)
+HIDDEN J_SIMD_UNSAFE void
+jsimd_encode_mcu_AC_first_prepare_neon(const JCOEF *block_arg,
+                                       const int *jpeg_natural_order_start_arg,
+                                       int Sl, int Al, UJCOEF *values_arg,
+                                       size_t *zerobits_arg)
 {
-  UJCOEF *values_ptr = values;
-  UJCOEF *diff_values_ptr = values + DCTSIZE2;
+  /* Sl coefficients and the corresponding natural-order table are supplied. */
+  const JCOEF * J_UNSAFE_INDEXABLE block = block_arg;
+  const int * J_UNSAFE_INDEXABLE jpeg_natural_order_start =
+    jpeg_natural_order_start_arg;
+  UJCOEF * J_UNSAFE_INDEXABLE values = values_arg;
+  size_t * J_UNSAFE_INDEXABLE zerobits = zerobits_arg;
+  UJCOEF * J_UNSAFE_INDEXABLE values_ptr = values;
+  UJCOEF * J_UNSAFE_INDEXABLE diff_values_ptr = values + DCTSIZE2;
 
   /* Rows of coefficients to zero (since they haven't been processed) */
   int i, rows_to_zero = 8;
@@ -267,21 +273,27 @@ jsimd_encode_mcu_AC_first_prepare_neon(const JCOEF *block,
  * found in jcphuff.c.
  */
 
-HIDDEN int
-jsimd_encode_mcu_AC_refine_prepare_neon(const JCOEF *block,
-                                        const int *jpeg_natural_order_start,
-                                        int Sl, int Al, UJCOEF *absvalues,
-                                        size_t *bits)
+HIDDEN J_SIMD_UNSAFE int
+jsimd_encode_mcu_AC_refine_prepare_neon(const JCOEF *block_arg,
+                                        const int *jpeg_natural_order_start_arg,
+                                        int Sl, int Al, UJCOEF *absvalues_arg,
+                                        size_t *bits_arg)
 {
+  /* The refinement kernel uses the same coefficient/table contracts. */
+  const JCOEF * J_UNSAFE_INDEXABLE block = block_arg;
+  const int * J_UNSAFE_INDEXABLE jpeg_natural_order_start =
+    jpeg_natural_order_start_arg;
+  UJCOEF * J_UNSAFE_INDEXABLE absvalues = absvalues_arg;
+  size_t * J_UNSAFE_INDEXABLE bits = bits_arg;
   /* Temporary storage buffers for data used to compute the signbits bitmap and
    * the end-of-block (EOB) position
    */
   uint8_t coef_sign_bits[64];
   uint8_t coef_eq1_bits[64];
 
-  UJCOEF *absvalues_ptr = absvalues;
-  uint8_t *coef_sign_bits_ptr = coef_sign_bits;
-  uint8_t *eq1_bits_ptr = coef_eq1_bits;
+  UJCOEF * J_UNSAFE_INDEXABLE absvalues_ptr = absvalues;
+  uint8_t * J_UNSAFE_INDEXABLE coef_sign_bits_ptr = coef_sign_bits;
+  uint8_t * J_UNSAFE_INDEXABLE eq1_bits_ptr = coef_eq1_bits;
 
   /* Rows of coefficients to zero (since they haven't been processed) */
   int i, rows_to_zero = 8;

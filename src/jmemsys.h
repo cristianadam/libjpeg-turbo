@@ -20,6 +20,10 @@
  * symbol supplied in jconfig.h.
  */
 
+#ifndef JMEMSYS_H
+#define JMEMSYS_H
+
+#include "jsafe-c.h"
 
 /*
  * These two functions are used to allocate and release small chunks of
@@ -31,8 +35,8 @@
  * size of the object being freed, just in case it's needed.
  */
 
-EXTERN(void *) jpeg_get_small(j_common_ptr cinfo, size_t sizeofobject);
-EXTERN(void) jpeg_free_small(j_common_ptr cinfo, void *object,
+EXTERN(void *J_NULLABLE) jpeg_get_small(j_common_ptr cinfo, size_t sizeofobject);
+EXTERN(void) jpeg_free_small(j_common_ptr cinfo, void *J_NULLABLE object,
                              size_t sizeofobject);
 
 /*
@@ -43,8 +47,8 @@ EXTERN(void) jpeg_free_small(j_common_ptr cinfo, void *object,
  * large chunks.
  */
 
-EXTERN(void *) jpeg_get_large(j_common_ptr cinfo, size_t sizeofobject);
-EXTERN(void) jpeg_free_large(j_common_ptr cinfo, void *object,
+EXTERN(void *J_NULLABLE) jpeg_get_large(j_common_ptr cinfo, size_t sizeofobject);
+EXTERN(void) jpeg_free_large(j_common_ptr cinfo, void *J_NULLABLE object,
                              size_t sizeofobject);
 
 /*
@@ -113,9 +117,43 @@ typedef struct backing_store_struct {
 
   /* Private fields for system-dependent backing-store management */
   /* For a typical implementation with temp files, we need: */
-  FILE *temp_file;              /* stdio reference to temp file */
+  FILE *J_NULLABLE temp_file;   /* stdio reference to temp file, if any */
   char temp_name[TEMP_NAME_LENGTH]; /* name of temp file */
 } backing_store_info;
+
+/* The control blocks for virtual arrays are shared by every Safe C
+ * translation unit so their type signatures agree at link time. */
+struct jvirt_sarray_control {
+  JSAMPARRAY J_NULLABLE mem_buffer;
+  JDIMENSION rows_in_array;
+  JDIMENSION samplesperrow;
+  JDIMENSION maxaccess;
+  JDIMENSION rows_in_mem;
+  JDIMENSION rowsperchunk;
+  JDIMENSION cur_start_row;
+  JDIMENSION first_undef_row;
+  boolean pre_zero;
+  boolean dirty;
+  boolean b_s_open;
+  jvirt_sarray_ptr J_NULLABLE next;
+  backing_store_info b_s_info;
+};
+
+struct jvirt_barray_control {
+  JBLOCKARRAY J_NULLABLE mem_buffer;
+  JDIMENSION rows_in_array;
+  JDIMENSION blocksperrow;
+  JDIMENSION maxaccess;
+  JDIMENSION rows_in_mem;
+  JDIMENSION rowsperchunk;
+  JDIMENSION cur_start_row;
+  JDIMENSION first_undef_row;
+  boolean pre_zero;
+  boolean dirty;
+  boolean b_s_open;
+  jvirt_barray_ptr J_NULLABLE next;
+  backing_store_info b_s_info;
+};
 
 
 /*
@@ -145,3 +183,5 @@ EXTERN(void) jpeg_open_backing_store(j_common_ptr cinfo,
 
 EXTERN(long) jpeg_mem_init(j_common_ptr cinfo);
 EXTERN(void) jpeg_mem_term(j_common_ptr cinfo);
+
+#endif /* JMEMSYS_H */

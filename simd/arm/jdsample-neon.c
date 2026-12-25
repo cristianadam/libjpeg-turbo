@@ -49,14 +49,17 @@
  *     c5(upsampled) = s2
  */
 
-HIDDEN void
+HIDDEN J_SIMD_UNSAFE void
 jsimd_h2v1_fancy_upsample_neon(int max_v_samp_factor,
                                JDIMENSION downsampled_width,
                                JSAMPARRAY input_data,
                                JSAMPARRAY *output_data_ptr)
 {
-  JSAMPARRAY output_data = *output_data_ptr;
-  JSAMPROW inptr, outptr;
+  /* The output pointer is updated by the core between calls.  Trust the
+   * caller's row counts and widths only inside these NEON kernels. */
+  jsimd_rows input = (jsimd_rows)(void *)input_data;
+  jsimd_rows output = *(jsimd_rows *)(void *)output_data_ptr;
+  jsimd_row inptr, outptr;
   int inrow;
   unsigned colctr;
   /* Set up constants. */
@@ -64,8 +67,8 @@ jsimd_h2v1_fancy_upsample_neon(int max_v_samp_factor,
   const uint8x8_t three_u8 = vdup_n_u8(3);
 
   for (inrow = 0; inrow < max_v_samp_factor; inrow++) {
-    inptr = input_data[inrow];
-    outptr = output_data[inrow];
+    inptr = input[inrow];
+    outptr = output[inrow];
     /* First component value in this row of the original image */
     *outptr = (JSAMPLE)GETJSAMPLE(*inptr);
 
@@ -195,14 +198,17 @@ jsimd_h2v1_fancy_upsample_neon(int max_v_samp_factor,
  *     c35(upsampled) = s2C
  */
 
-HIDDEN void
+HIDDEN J_SIMD_UNSAFE void
 jsimd_h2v2_fancy_upsample_neon(int max_v_samp_factor,
                                JDIMENSION downsampled_width,
                                JSAMPARRAY input_data,
                                JSAMPARRAY *output_data_ptr)
 {
-  JSAMPARRAY output_data = *output_data_ptr;
-  JSAMPROW inptr0, inptr1, inptr2, outptr0, outptr1;
+  /* The output pointer is updated by the core between calls.  Trust the
+   * caller's row counts and widths only inside these NEON kernels. */
+  jsimd_rows input = (jsimd_rows)(void *)input_data;
+  jsimd_rows output = *(jsimd_rows *)(void *)output_data_ptr;
+  jsimd_row inptr0, inptr1, inptr2, outptr0, outptr1;
   int inrow, outrow;
   unsigned colctr;
   /* Set up constants. */
@@ -212,14 +218,14 @@ jsimd_h2v2_fancy_upsample_neon(int max_v_samp_factor,
 
   inrow = outrow = 0;
   while (outrow < max_v_samp_factor) {
-    inptr0 = input_data[inrow - 1];
-    inptr1 = input_data[inrow];
-    inptr2 = input_data[inrow + 1];
+    inptr0 = input[inrow - 1];
+    inptr1 = input[inrow];
+    inptr2 = input[inrow + 1];
     /* Suffixes 0 and 1 denote the upper and lower rows of output components,
      * respectively.
      */
-    outptr0 = output_data[outrow++];
-    outptr1 = output_data[outrow++];
+    outptr0 = output[outrow++];
+    outptr1 = output[outrow++];
 
     /* First component value in this row of the original image */
     int s0colsum0 = GETJSAMPLE(*inptr1) * 3 + GETJSAMPLE(*inptr0);
@@ -401,14 +407,17 @@ jsimd_h2v2_fancy_upsample_neon(int max_v_samp_factor,
  *     c5(upsampled) = sC
  */
 
-HIDDEN void
+HIDDEN J_SIMD_UNSAFE void
 jsimd_h1v2_fancy_upsample_neon(int max_v_samp_factor,
                                JDIMENSION downsampled_width,
                                JSAMPARRAY input_data,
                                JSAMPARRAY *output_data_ptr)
 {
-  JSAMPARRAY output_data = *output_data_ptr;
-  JSAMPROW inptr0, inptr1, inptr2, outptr0, outptr1;
+  /* The output pointer is updated by the core between calls.  Trust the
+   * caller's row counts and widths only inside these NEON kernels. */
+  jsimd_rows input = (jsimd_rows)(void *)input_data;
+  jsimd_rows output = *(jsimd_rows *)(void *)output_data_ptr;
+  jsimd_row inptr0, inptr1, inptr2, outptr0, outptr1;
   int inrow, outrow;
   unsigned colctr;
   /* Set up constants. */
@@ -417,14 +426,14 @@ jsimd_h1v2_fancy_upsample_neon(int max_v_samp_factor,
 
   inrow = outrow = 0;
   while (outrow < max_v_samp_factor) {
-    inptr0 = input_data[inrow - 1];
-    inptr1 = input_data[inrow];
-    inptr2 = input_data[inrow + 1];
+    inptr0 = input[inrow - 1];
+    inptr1 = input[inrow];
+    inptr2 = input[inrow + 1];
     /* Suffixes 0 and 1 denote the upper and lower rows of output components,
      * respectively.
      */
-    outptr0 = output_data[outrow++];
-    outptr1 = output_data[outrow++];
+    outptr0 = output[outrow++];
+    outptr1 = output[outrow++];
     inrow++;
 
     /* The size of the input and output buffers is always a multiple of 32
@@ -478,18 +487,21 @@ jsimd_h1v2_fancy_upsample_neon(int max_v_samp_factor,
  *     c2(upsampled) = c3(upsampled) = s1
  */
 
-HIDDEN void
+HIDDEN J_SIMD_UNSAFE void
 jsimd_h2v1_upsample_neon(int max_v_samp_factor, JDIMENSION output_width,
                          JSAMPARRAY input_data, JSAMPARRAY *output_data_ptr)
 {
-  JSAMPARRAY output_data = *output_data_ptr;
-  JSAMPROW inptr, outptr;
+  /* The output pointer is updated by the core between calls.  Trust the
+   * caller's row counts and widths only inside these NEON kernels. */
+  jsimd_rows input = (jsimd_rows)(void *)input_data;
+  jsimd_rows output = *(jsimd_rows *)(void *)output_data_ptr;
+  jsimd_row inptr, outptr;
   int inrow;
   unsigned colctr;
 
   for (inrow = 0; inrow < max_v_samp_factor; inrow++) {
-    inptr = input_data[inrow];
-    outptr = output_data[inrow];
+    inptr = input[inrow];
+    outptr = output[inrow];
     for (colctr = 0; 2 * colctr < output_width; colctr += 16) {
       uint8x16_t samples = vld1q_u8(inptr + colctr);
       /* Duplicate the samples.  The store operation below interleaves them so
@@ -530,19 +542,22 @@ jsimd_h2v1_upsample_neon(int max_v_samp_factor, JDIMENSION output_width,
  *     c10(upsampled) = c11(upsampled) = c14(upsampled) = c15(upsampled) = s1B
  */
 
-HIDDEN void
+HIDDEN J_SIMD_UNSAFE void
 jsimd_h2v2_upsample_neon(int max_v_samp_factor, JDIMENSION output_width,
                          JSAMPARRAY input_data, JSAMPARRAY *output_data_ptr)
 {
-  JSAMPARRAY output_data = *output_data_ptr;
-  JSAMPROW inptr, outptr0, outptr1;
+  /* The output pointer is updated by the core between calls.  Trust the
+   * caller's row counts and widths only inside these NEON kernels. */
+  jsimd_rows input = (jsimd_rows)(void *)input_data;
+  jsimd_rows output = *(jsimd_rows *)(void *)output_data_ptr;
+  jsimd_row inptr, outptr0, outptr1;
   int inrow, outrow;
   unsigned colctr;
 
   for (inrow = 0, outrow = 0; outrow < max_v_samp_factor; inrow++) {
-    inptr = input_data[inrow];
-    outptr0 = output_data[outrow++];
-    outptr1 = output_data[outrow++];
+    inptr = input[inrow];
+    outptr0 = output[outrow++];
+    outptr1 = output[outrow++];
 
     for (colctr = 0; 2 * colctr < output_width; colctr += 16) {
       uint8x16_t samples = vld1q_u8(inptr + colctr);

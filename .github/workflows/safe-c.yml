@@ -1,0 +1,23 @@
+name: Safe C
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  safe-c:
+    runs-on: macos-14
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Safe C 0.5.28
+        run: |
+          brew install safe-c-project/tap/safe-c || brew upgrade safe-c-project/tap/safe-c || brew list safe-c
+          safecc --version | grep -q 'Safe C 0.5.28'
+          echo "SAFECXX=$(command -v safecc)" >> "$GITHUB_ENV"
+      - name: Front-end, object, and architecture-appropriate SIMD gates
+        run: |
+          SAFEC_REQUIRED=1 SAFE_C_OBJECTS=1 scripts/safe-c/safe-c-check.sh
+      - name: Safe C SIMD/scalar runtime and stock regression tests
+        run: |
+          SAFE_C_FULL_TESTS=1 SAFE_C_PLAIN_TESTS=1 scripts/safe-c/safe-c-test.sh

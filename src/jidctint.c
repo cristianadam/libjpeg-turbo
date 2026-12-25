@@ -186,6 +186,103 @@
   (((ISLOW_MULT_TYPE)(coef)) * (quantval) * scaling_factor)
 #endif
 
+#ifdef __SAFE_C__
+typedef ISLOW_MULT_TYPE * __bidi_indexable jidctint_quant_view;
+typedef _JSAMPLE * __bidi_indexable jidctint_range_view;
+#else
+typedef ISLOW_MULT_TYPE *jidctint_quant_view;
+typedef _JSAMPLE *jidctint_range_view;
+#endif
+
+/* dct_table is a component-owned array of 64 ISLOW_MULT_TYPE entries.  Keep
+ * the void* cast in this helper; the cast itself forges no pointer. */
+J_UNSAFE static INLINE jidctint_quant_view
+jidctint_quant_table(void *p)
+{
+  if (p == NULL)
+    J_SAFE_ABORT();
+#ifdef __SAFE_C__
+  void * __bidi_indexable view;
+  view = J_FORGE_BYTES(void *, p, DCTSIZE2 * sizeof(ISLOW_MULT_TYPE));
+  return (jidctint_quant_view)view;
+#else
+  return (ISLOW_MULT_TYPE *)p;
+#endif
+}
+
+/* Recover the library-owned range-table base through its public pointer and
+ * forge the remaining table in _JSAMPLE units for checked IDCT lookups. */
+J_UNSAFE static INLINE jidctint_range_view
+jidctint_range_table(j_decompress_ptr cinfo)
+{
+  if (cinfo->sample_range_limit == NULL)
+    J_SAFE_ABORT();
+#ifdef __SAFE_C__
+  _JSAMPLE *base;
+  base = J_FORGE_SINGLE(_JSAMPLE *,
+      (void *)(intptr_t)cinfo->sample_range_limit);
+  return J_FORGE_BYTES(_JSAMPLE *, base,
+      (4 * (_MAXJSAMPLE + 1) + _CENTERJSAMPLE) * sizeof(_JSAMPLE));
+#else
+  return (_JSAMPLE *)cinfo->sample_range_limit;
+#endif
+}
+
+/* All inverse-DCT entry points receive a 64-coefficient block, a 64-entry
+ * multiplier table, and a range table with four post-IDCT segments.  Forge
+ * those caller borrows once, then use only bounded views.  The workspace is
+ * a local array; output_view and outview describe the caller's row array and
+ * the row samples through output_col + the routine's output width.  Every
+ * forge size is a byte count. */
+#ifdef __SAFE_C__
+#define J_IDCT_PTR(T)  T * __bidi_indexable
+#define J_IDCT_OUTPUT_DECLS \
+  _JSAMPROW * __bidi_indexable output_view; \
+  _JSAMPLE * __bidi_indexable outview; \
+  _JSAMPLE * __bidi_indexable outptr; \
+  _JSAMPLE * __bidi_indexable range_limit
+#define J_IDCT_FORGE_INPUT(cinfo, compptr, coef_block, output_buf, workspace, rows) \
+  quantptr = jidctint_quant_table(compptr->dct_table); \
+  range_limit = jidctint_range_table(cinfo); \
+  range_limit += _CENTERJSAMPLE; \
+  J_UNSAFE_BEGIN \
+  inptr = J_FORGE_BYTES(JCOEF *, coef_block, DCTSIZE2 * sizeof(JCOEF)); \
+  output_view = J_FORGE_BYTES(_JSAMPROW *, output_buf, \
+                             (rows) * sizeof(_JSAMPROW)); \
+  wsptr = J_FORGE_BYTES(int *, workspace, sizeof(workspace)); \
+  J_UNSAFE_END
+#define J_IDCT_FORGE_WORKSPACE(workspace) \
+  J_UNSAFE_BEGIN \
+  wsptr = J_FORGE_BYTES(int *, workspace, sizeof(workspace)); \
+  J_UNSAFE_END
+#define J_IDCT_OUTPUT_ROW(view, ctr, col, width) \
+  J_UNSAFE_BEGIN \
+  outview = J_FORGE_BYTES(_JSAMPLE *, (view)[ctr], \
+                         ((col) + (width)) * sizeof(_JSAMPLE)); \
+  J_UNSAFE_END; \
+  outptr = outview + (col)
+#else
+#define J_IDCT_PTR(T)  T *
+#define J_IDCT_OUTPUT_DECLS \
+  _JSAMPROW *output_view; \
+  _JSAMPROW outptr; \
+  _JSAMPLE *outview; \
+  _JSAMPLE *range_limit
+#define J_IDCT_FORGE_INPUT(cinfo, compptr, coef_block, output_buf, workspace, rows) \
+  do { \
+    inptr = coef_block; \
+    quantptr = jidctint_quant_table(compptr->dct_table); \
+    range_limit = jidctint_range_table(cinfo); \
+    range_limit += _CENTERJSAMPLE; \
+    output_view = output_buf; \
+    wsptr = workspace; \
+  } while (0)
+#define J_IDCT_FORGE_WORKSPACE(workspace)  do { wsptr = workspace; } while (0)
+#define J_IDCT_OUTPUT_ROW(view, ctr, col, width) \
+  do { outview = (view)[ctr]; } while (0); \
+  outptr = outview + (col)
+#endif
+
 
 /*
  * Perform dequantization and inverse DCT on one block of coefficients.
@@ -199,11 +296,10 @@ _jpeg_idct_islow(j_decompress_ptr cinfo, jpeg_component_info *compptr,
   JLONG tmp0, tmp1, tmp2, tmp3;
   JLONG tmp10, tmp11, tmp12, tmp13;
   JLONG z1, z2, z3, z4, z5;
-  JCOEFPTR inptr;
-  ISLOW_MULT_TYPE *quantptr;
-  int *wsptr;
-  _JSAMPROW outptr;
-  _JSAMPLE *range_limit = IDCT_range_limit(cinfo);
+  J_IDCT_PTR(JCOEF) inptr;
+  J_IDCT_PTR(ISLOW_MULT_TYPE) quantptr;
+  J_IDCT_PTR(int) wsptr;
+  J_IDCT_OUTPUT_DECLS;
   int ctr;
   int workspace[DCTSIZE2];      /* buffers data between passes */
   SHIFT_TEMPS
@@ -213,9 +309,7 @@ _jpeg_idct_islow(j_decompress_ptr cinfo, jpeg_component_info *compptr,
   /* Note results are scaled up by sqrt(8) compared to a true IDCT; */
   /* furthermore, we scale the results by 2**PASS1_BITS. */
 
-  inptr = coef_block;
-  quantptr = (ISLOW_MULT_TYPE *)compptr->dct_table;
-  wsptr = workspace;
+  J_IDCT_FORGE_INPUT(cinfo, compptr, coef_block, output_buf, workspace, DCTSIZE);
   for (ctr = DCTSIZE; ctr > 0; ctr--) {
     /* Due to quantization, we will usually find that many of the input
      * coefficients are zero, especially the AC terms.  We can exploit this
@@ -322,9 +416,9 @@ _jpeg_idct_islow(j_decompress_ptr cinfo, jpeg_component_info *compptr,
   /* Note that we must descale the results by a factor of 8 == 2**3, */
   /* and also undo the PASS1_BITS scaling. */
 
-  wsptr = workspace;
+  J_IDCT_FORGE_WORKSPACE(workspace);
   for (ctr = 0; ctr < DCTSIZE; ctr++) {
-    outptr = output_buf[ctr] + output_col;
+    J_IDCT_OUTPUT_ROW(output_view, ctr, output_col, DCTSIZE);
     /* Rows of zeroes can be exploited in the same way as we did with columns.
      * However, the column calculation has created many nonzero AC terms, so
      * the simplification applies less often (typically 5% to 10% of the time).
@@ -453,11 +547,10 @@ _jpeg_idct_7x7(j_decompress_ptr cinfo, jpeg_component_info *compptr,
 {
   JLONG tmp0, tmp1, tmp2, tmp10, tmp11, tmp12, tmp13;
   JLONG z1, z2, z3;
-  JCOEFPTR inptr;
-  ISLOW_MULT_TYPE *quantptr;
-  int *wsptr;
-  _JSAMPROW outptr;
-  _JSAMPLE *range_limit = IDCT_range_limit(cinfo);
+  J_IDCT_PTR(JCOEF) inptr;
+  J_IDCT_PTR(ISLOW_MULT_TYPE) quantptr;
+  J_IDCT_PTR(int) wsptr;
+  J_IDCT_OUTPUT_DECLS;
   int ctr;
   int workspace[7 * 7];         /* buffers data between passes */
   SHIFT_TEMPS
@@ -465,9 +558,7 @@ _jpeg_idct_7x7(j_decompress_ptr cinfo, jpeg_component_info *compptr,
 
   /* Pass 1: process columns from input, store into work array. */
 
-  inptr = coef_block;
-  quantptr = (ISLOW_MULT_TYPE *)compptr->dct_table;
-  wsptr = workspace;
+  J_IDCT_FORGE_INPUT(cinfo, compptr, coef_block, output_buf, workspace, 7);
   for (ctr = 0; ctr < 7; ctr++, inptr++, quantptr++, wsptr++) {
     /* Even part */
 
@@ -519,9 +610,9 @@ _jpeg_idct_7x7(j_decompress_ptr cinfo, jpeg_component_info *compptr,
 
   /* Pass 2: process 7 rows from work array, store into output array. */
 
-  wsptr = workspace;
+  J_IDCT_FORGE_WORKSPACE(workspace);
   for (ctr = 0; ctr < 7; ctr++) {
-    outptr = output_buf[ctr] + output_col;
+    J_IDCT_OUTPUT_ROW(output_view, ctr, output_col, 7);
 
     /* Even part */
 
@@ -603,11 +694,10 @@ _jpeg_idct_6x6(j_decompress_ptr cinfo, jpeg_component_info *compptr,
 {
   JLONG tmp0, tmp1, tmp2, tmp10, tmp11, tmp12;
   JLONG z1, z2, z3;
-  JCOEFPTR inptr;
-  ISLOW_MULT_TYPE *quantptr;
-  int *wsptr;
-  _JSAMPROW outptr;
-  _JSAMPLE *range_limit = IDCT_range_limit(cinfo);
+  J_IDCT_PTR(JCOEF) inptr;
+  J_IDCT_PTR(ISLOW_MULT_TYPE) quantptr;
+  J_IDCT_PTR(int) wsptr;
+  J_IDCT_OUTPUT_DECLS;
   int ctr;
   int workspace[6 * 6];         /* buffers data between passes */
   SHIFT_TEMPS
@@ -615,9 +705,7 @@ _jpeg_idct_6x6(j_decompress_ptr cinfo, jpeg_component_info *compptr,
 
   /* Pass 1: process columns from input, store into work array. */
 
-  inptr = coef_block;
-  quantptr = (ISLOW_MULT_TYPE *)compptr->dct_table;
-  wsptr = workspace;
+  J_IDCT_FORGE_INPUT(cinfo, compptr, coef_block, output_buf, workspace, 6);
   for (ctr = 0; ctr < 6; ctr++, inptr++, quantptr++, wsptr++) {
     /* Even part */
 
@@ -656,9 +744,9 @@ _jpeg_idct_6x6(j_decompress_ptr cinfo, jpeg_component_info *compptr,
 
   /* Pass 2: process 6 rows from work array, store into output array. */
 
-  wsptr = workspace;
+  J_IDCT_FORGE_WORKSPACE(workspace);
   for (ctr = 0; ctr < 6; ctr++) {
-    outptr = output_buf[ctr] + output_col;
+    J_IDCT_OUTPUT_ROW(output_view, ctr, output_col, 6);
 
     /* Even part */
 
@@ -725,11 +813,10 @@ _jpeg_idct_5x5(j_decompress_ptr cinfo, jpeg_component_info *compptr,
 {
   JLONG tmp0, tmp1, tmp10, tmp11, tmp12;
   JLONG z1, z2, z3;
-  JCOEFPTR inptr;
-  ISLOW_MULT_TYPE *quantptr;
-  int *wsptr;
-  _JSAMPROW outptr;
-  _JSAMPLE *range_limit = IDCT_range_limit(cinfo);
+  J_IDCT_PTR(JCOEF) inptr;
+  J_IDCT_PTR(ISLOW_MULT_TYPE) quantptr;
+  J_IDCT_PTR(int) wsptr;
+  J_IDCT_OUTPUT_DECLS;
   int ctr;
   int workspace[5 * 5];         /* buffers data between passes */
   SHIFT_TEMPS
@@ -737,9 +824,7 @@ _jpeg_idct_5x5(j_decompress_ptr cinfo, jpeg_component_info *compptr,
 
   /* Pass 1: process columns from input, store into work array. */
 
-  inptr = coef_block;
-  quantptr = (ISLOW_MULT_TYPE *)compptr->dct_table;
-  wsptr = workspace;
+  J_IDCT_FORGE_INPUT(cinfo, compptr, coef_block, output_buf, workspace, 5);
   for (ctr = 0; ctr < 5; ctr++, inptr++, quantptr++, wsptr++) {
     /* Even part */
 
@@ -776,9 +861,9 @@ _jpeg_idct_5x5(j_decompress_ptr cinfo, jpeg_component_info *compptr,
 
   /* Pass 2: process 5 rows from work array, store into output array. */
 
-  wsptr = workspace;
+  J_IDCT_FORGE_WORKSPACE(workspace);
   for (ctr = 0; ctr < 5; ctr++) {
-    outptr = output_buf[ctr] + output_col;
+    J_IDCT_OUTPUT_ROW(output_view, ctr, output_col, 5);
 
     /* Even part */
 
@@ -840,11 +925,10 @@ _jpeg_idct_3x3(j_decompress_ptr cinfo, jpeg_component_info *compptr,
                JDIMENSION output_col)
 {
   JLONG tmp0, tmp2, tmp10, tmp12;
-  JCOEFPTR inptr;
-  ISLOW_MULT_TYPE *quantptr;
-  int *wsptr;
-  _JSAMPROW outptr;
-  _JSAMPLE *range_limit = IDCT_range_limit(cinfo);
+  J_IDCT_PTR(JCOEF) inptr;
+  J_IDCT_PTR(ISLOW_MULT_TYPE) quantptr;
+  J_IDCT_PTR(int) wsptr;
+  J_IDCT_OUTPUT_DECLS;
   int ctr;
   int workspace[3 * 3];         /* buffers data between passes */
   SHIFT_TEMPS
@@ -852,9 +936,7 @@ _jpeg_idct_3x3(j_decompress_ptr cinfo, jpeg_component_info *compptr,
 
   /* Pass 1: process columns from input, store into work array. */
 
-  inptr = coef_block;
-  quantptr = (ISLOW_MULT_TYPE *)compptr->dct_table;
-  wsptr = workspace;
+  J_IDCT_FORGE_INPUT(cinfo, compptr, coef_block, output_buf, workspace, 3);
   for (ctr = 0; ctr < 3; ctr++, inptr++, quantptr++, wsptr++) {
     /* Even part */
 
@@ -881,9 +963,9 @@ _jpeg_idct_3x3(j_decompress_ptr cinfo, jpeg_component_info *compptr,
 
   /* Pass 2: process 3 rows from work array, store into output array. */
 
-  wsptr = workspace;
+  J_IDCT_FORGE_WORKSPACE(workspace);
   for (ctr = 0; ctr < 3; ctr++) {
-    outptr = output_buf[ctr] + output_col;
+    J_IDCT_OUTPUT_ROW(output_view, ctr, output_col, 3);
 
     /* Even part */
 
@@ -932,11 +1014,10 @@ _jpeg_idct_9x9(j_decompress_ptr cinfo, jpeg_component_info *compptr,
 {
   JLONG tmp0, tmp1, tmp2, tmp3, tmp10, tmp11, tmp12, tmp13, tmp14;
   JLONG z1, z2, z3, z4;
-  JCOEFPTR inptr;
-  ISLOW_MULT_TYPE *quantptr;
-  int *wsptr;
-  _JSAMPROW outptr;
-  _JSAMPLE *range_limit = IDCT_range_limit(cinfo);
+  J_IDCT_PTR(JCOEF) inptr;
+  J_IDCT_PTR(ISLOW_MULT_TYPE) quantptr;
+  J_IDCT_PTR(int) wsptr;
+  J_IDCT_OUTPUT_DECLS;
   int ctr;
   int workspace[8 * 9];         /* buffers data between passes */
   SHIFT_TEMPS
@@ -944,9 +1025,7 @@ _jpeg_idct_9x9(j_decompress_ptr cinfo, jpeg_component_info *compptr,
 
   /* Pass 1: process columns from input, store into work array. */
 
-  inptr = coef_block;
-  quantptr = (ISLOW_MULT_TYPE *)compptr->dct_table;
-  wsptr = workspace;
+  J_IDCT_FORGE_INPUT(cinfo, compptr, coef_block, output_buf, workspace, 9);
   for (ctr = 0; ctr < 8; ctr++, inptr++, quantptr++, wsptr++) {
     /* Even part */
 
@@ -1007,9 +1086,9 @@ _jpeg_idct_9x9(j_decompress_ptr cinfo, jpeg_component_info *compptr,
 
   /* Pass 2: process 9 rows from work array, store into output array. */
 
-  wsptr = workspace;
+  J_IDCT_FORGE_WORKSPACE(workspace);
   for (ctr = 0; ctr < 9; ctr++) {
-    outptr = output_buf[ctr] + output_col;
+    J_IDCT_OUTPUT_ROW(output_view, ctr, output_col, 9);
 
     /* Even part */
 
@@ -1105,11 +1184,10 @@ _jpeg_idct_10x10(j_decompress_ptr cinfo, jpeg_component_info *compptr,
   JLONG tmp10, tmp11, tmp12, tmp13, tmp14;
   JLONG tmp20, tmp21, tmp22, tmp23, tmp24;
   JLONG z1, z2, z3, z4, z5;
-  JCOEFPTR inptr;
-  ISLOW_MULT_TYPE *quantptr;
-  int *wsptr;
-  _JSAMPROW outptr;
-  _JSAMPLE *range_limit = IDCT_range_limit(cinfo);
+  J_IDCT_PTR(JCOEF) inptr;
+  J_IDCT_PTR(ISLOW_MULT_TYPE) quantptr;
+  J_IDCT_PTR(int) wsptr;
+  J_IDCT_OUTPUT_DECLS;
   int ctr;
   int workspace[8 * 10];        /* buffers data between passes */
   SHIFT_TEMPS
@@ -1117,9 +1195,7 @@ _jpeg_idct_10x10(j_decompress_ptr cinfo, jpeg_component_info *compptr,
 
   /* Pass 1: process columns from input, store into work array. */
 
-  inptr = coef_block;
-  quantptr = (ISLOW_MULT_TYPE *)compptr->dct_table;
-  wsptr = workspace;
+  J_IDCT_FORGE_INPUT(cinfo, compptr, coef_block, output_buf, workspace, 10);
   for (ctr = 0; ctr < 8; ctr++, inptr++, quantptr++, wsptr++) {
     /* Even part */
 
@@ -1191,9 +1267,9 @@ _jpeg_idct_10x10(j_decompress_ptr cinfo, jpeg_component_info *compptr,
 
   /* Pass 2: process 10 rows from work array, store into output array. */
 
-  wsptr = workspace;
+  J_IDCT_FORGE_WORKSPACE(workspace);
   for (ctr = 0; ctr < 10; ctr++) {
-    outptr = output_buf[ctr] + output_col;
+    J_IDCT_OUTPUT_ROW(output_view, ctr, output_col, 10);
 
     /* Even part */
 
@@ -1301,11 +1377,10 @@ _jpeg_idct_11x11(j_decompress_ptr cinfo, jpeg_component_info *compptr,
   JLONG tmp10, tmp11, tmp12, tmp13, tmp14;
   JLONG tmp20, tmp21, tmp22, tmp23, tmp24, tmp25;
   JLONG z1, z2, z3, z4;
-  JCOEFPTR inptr;
-  ISLOW_MULT_TYPE *quantptr;
-  int *wsptr;
-  _JSAMPROW outptr;
-  _JSAMPLE *range_limit = IDCT_range_limit(cinfo);
+  J_IDCT_PTR(JCOEF) inptr;
+  J_IDCT_PTR(ISLOW_MULT_TYPE) quantptr;
+  J_IDCT_PTR(int) wsptr;
+  J_IDCT_OUTPUT_DECLS;
   int ctr;
   int workspace[8 * 11];        /* buffers data between passes */
   SHIFT_TEMPS
@@ -1313,9 +1388,7 @@ _jpeg_idct_11x11(j_decompress_ptr cinfo, jpeg_component_info *compptr,
 
   /* Pass 1: process columns from input, store into work array. */
 
-  inptr = coef_block;
-  quantptr = (ISLOW_MULT_TYPE *)compptr->dct_table;
-  wsptr = workspace;
+  J_IDCT_FORGE_INPUT(cinfo, compptr, coef_block, output_buf, workspace, 11);
   for (ctr = 0; ctr < 8; ctr++, inptr++, quantptr++, wsptr++) {
     /* Even part */
 
@@ -1385,9 +1458,9 @@ _jpeg_idct_11x11(j_decompress_ptr cinfo, jpeg_component_info *compptr,
 
   /* Pass 2: process 11 rows from work array, store into output array. */
 
-  wsptr = workspace;
+  J_IDCT_FORGE_WORKSPACE(workspace);
   for (ctr = 0; ctr < 11; ctr++) {
-    outptr = output_buf[ctr] + output_col;
+    J_IDCT_OUTPUT_ROW(output_view, ctr, output_col, 11);
 
     /* Even part */
 
@@ -1496,11 +1569,10 @@ _jpeg_idct_12x12(j_decompress_ptr cinfo, jpeg_component_info *compptr,
   JLONG tmp10, tmp11, tmp12, tmp13, tmp14, tmp15;
   JLONG tmp20, tmp21, tmp22, tmp23, tmp24, tmp25;
   JLONG z1, z2, z3, z4;
-  JCOEFPTR inptr;
-  ISLOW_MULT_TYPE *quantptr;
-  int *wsptr;
-  _JSAMPROW outptr;
-  _JSAMPLE *range_limit = IDCT_range_limit(cinfo);
+  J_IDCT_PTR(JCOEF) inptr;
+  J_IDCT_PTR(ISLOW_MULT_TYPE) quantptr;
+  J_IDCT_PTR(int) wsptr;
+  J_IDCT_OUTPUT_DECLS;
   int ctr;
   int workspace[8 * 12];        /* buffers data between passes */
   SHIFT_TEMPS
@@ -1508,9 +1580,7 @@ _jpeg_idct_12x12(j_decompress_ptr cinfo, jpeg_component_info *compptr,
 
   /* Pass 1: process columns from input, store into work array. */
 
-  inptr = coef_block;
-  quantptr = (ISLOW_MULT_TYPE *)compptr->dct_table;
-  wsptr = workspace;
+  J_IDCT_FORGE_INPUT(cinfo, compptr, coef_block, output_buf, workspace, 12);
   for (ctr = 0; ctr < 8; ctr++, inptr++, quantptr++, wsptr++) {
     /* Even part */
 
@@ -1590,9 +1660,9 @@ _jpeg_idct_12x12(j_decompress_ptr cinfo, jpeg_component_info *compptr,
 
   /* Pass 2: process 12 rows from work array, store into output array. */
 
-  wsptr = workspace;
+  J_IDCT_FORGE_WORKSPACE(workspace);
   for (ctr = 0; ctr < 12; ctr++) {
-    outptr = output_buf[ctr] + output_col;
+    J_IDCT_OUTPUT_ROW(output_view, ctr, output_col, 12);
 
     /* Even part */
 
@@ -1713,11 +1783,10 @@ _jpeg_idct_13x13(j_decompress_ptr cinfo, jpeg_component_info *compptr,
   JLONG tmp10, tmp11, tmp12, tmp13, tmp14, tmp15;
   JLONG tmp20, tmp21, tmp22, tmp23, tmp24, tmp25, tmp26;
   JLONG z1, z2, z3, z4;
-  JCOEFPTR inptr;
-  ISLOW_MULT_TYPE *quantptr;
-  int *wsptr;
-  _JSAMPROW outptr;
-  _JSAMPLE *range_limit = IDCT_range_limit(cinfo);
+  J_IDCT_PTR(JCOEF) inptr;
+  J_IDCT_PTR(ISLOW_MULT_TYPE) quantptr;
+  J_IDCT_PTR(int) wsptr;
+  J_IDCT_OUTPUT_DECLS;
   int ctr;
   int workspace[8 * 13];        /* buffers data between passes */
   SHIFT_TEMPS
@@ -1725,9 +1794,7 @@ _jpeg_idct_13x13(j_decompress_ptr cinfo, jpeg_component_info *compptr,
 
   /* Pass 1: process columns from input, store into work array. */
 
-  inptr = coef_block;
-  quantptr = (ISLOW_MULT_TYPE *)compptr->dct_table;
-  wsptr = workspace;
+  J_IDCT_FORGE_INPUT(cinfo, compptr, coef_block, output_buf, workspace, 13);
   for (ctr = 0; ctr < 8; ctr++, inptr++, quantptr++, wsptr++) {
     /* Even part */
 
@@ -1812,9 +1879,9 @@ _jpeg_idct_13x13(j_decompress_ptr cinfo, jpeg_component_info *compptr,
 
   /* Pass 2: process 13 rows from work array, store into output array. */
 
-  wsptr = workspace;
+  J_IDCT_FORGE_WORKSPACE(workspace);
   for (ctr = 0; ctr < 13; ctr++) {
-    outptr = output_buf[ctr] + output_col;
+    J_IDCT_OUTPUT_ROW(output_view, ctr, output_col, 13);
 
     /* Even part */
 
@@ -1942,11 +2009,10 @@ _jpeg_idct_14x14(j_decompress_ptr cinfo, jpeg_component_info *compptr,
   JLONG tmp10, tmp11, tmp12, tmp13, tmp14, tmp15, tmp16;
   JLONG tmp20, tmp21, tmp22, tmp23, tmp24, tmp25, tmp26;
   JLONG z1, z2, z3, z4;
-  JCOEFPTR inptr;
-  ISLOW_MULT_TYPE *quantptr;
-  int *wsptr;
-  _JSAMPROW outptr;
-  _JSAMPLE *range_limit = IDCT_range_limit(cinfo);
+  J_IDCT_PTR(JCOEF) inptr;
+  J_IDCT_PTR(ISLOW_MULT_TYPE) quantptr;
+  J_IDCT_PTR(int) wsptr;
+  J_IDCT_OUTPUT_DECLS;
   int ctr;
   int workspace[8 * 14];        /* buffers data between passes */
   SHIFT_TEMPS
@@ -1954,9 +2020,7 @@ _jpeg_idct_14x14(j_decompress_ptr cinfo, jpeg_component_info *compptr,
 
   /* Pass 1: process columns from input, store into work array. */
 
-  inptr = coef_block;
-  quantptr = (ISLOW_MULT_TYPE *)compptr->dct_table;
-  wsptr = workspace;
+  J_IDCT_FORGE_INPUT(cinfo, compptr, coef_block, output_buf, workspace, 14);
   for (ctr = 0; ctr < 8; ctr++, inptr++, quantptr++, wsptr++) {
     /* Even part */
 
@@ -2040,9 +2104,9 @@ _jpeg_idct_14x14(j_decompress_ptr cinfo, jpeg_component_info *compptr,
 
   /* Pass 2: process 14 rows from work array, store into output array. */
 
-  wsptr = workspace;
+  J_IDCT_FORGE_WORKSPACE(workspace);
   for (ctr = 0; ctr < 14; ctr++) {
-    outptr = output_buf[ctr] + output_col;
+    J_IDCT_OUTPUT_ROW(output_view, ctr, output_col, 14);
 
     /* Even part */
 
@@ -2169,11 +2233,10 @@ _jpeg_idct_15x15(j_decompress_ptr cinfo, jpeg_component_info *compptr,
   JLONG tmp10, tmp11, tmp12, tmp13, tmp14, tmp15, tmp16;
   JLONG tmp20, tmp21, tmp22, tmp23, tmp24, tmp25, tmp26, tmp27;
   JLONG z1, z2, z3, z4;
-  JCOEFPTR inptr;
-  ISLOW_MULT_TYPE *quantptr;
-  int *wsptr;
-  _JSAMPROW outptr;
-  _JSAMPLE *range_limit = IDCT_range_limit(cinfo);
+  J_IDCT_PTR(JCOEF) inptr;
+  J_IDCT_PTR(ISLOW_MULT_TYPE) quantptr;
+  J_IDCT_PTR(int) wsptr;
+  J_IDCT_OUTPUT_DECLS;
   int ctr;
   int workspace[8 * 15];        /* buffers data between passes */
   SHIFT_TEMPS
@@ -2181,9 +2244,7 @@ _jpeg_idct_15x15(j_decompress_ptr cinfo, jpeg_component_info *compptr,
 
   /* Pass 1: process columns from input, store into work array. */
 
-  inptr = coef_block;
-  quantptr = (ISLOW_MULT_TYPE *)compptr->dct_table;
-  wsptr = workspace;
+  J_IDCT_FORGE_INPUT(cinfo, compptr, coef_block, output_buf, workspace, 15);
   for (ctr = 0; ctr < 8; ctr++, inptr++, quantptr++, wsptr++) {
     /* Even part */
 
@@ -2273,9 +2334,9 @@ _jpeg_idct_15x15(j_decompress_ptr cinfo, jpeg_component_info *compptr,
 
   /* Pass 2: process 15 rows from work array, store into output array. */
 
-  wsptr = workspace;
+  J_IDCT_FORGE_WORKSPACE(workspace);
   for (ctr = 0; ctr < 15; ctr++) {
-    outptr = output_buf[ctr] + output_col;
+    J_IDCT_OUTPUT_ROW(output_view, ctr, output_col, 15);
 
     /* Even part */
 
@@ -2412,11 +2473,10 @@ _jpeg_idct_16x16(j_decompress_ptr cinfo, jpeg_component_info *compptr,
   JLONG tmp0, tmp1, tmp2, tmp3, tmp10, tmp11, tmp12, tmp13;
   JLONG tmp20, tmp21, tmp22, tmp23, tmp24, tmp25, tmp26, tmp27;
   JLONG z1, z2, z3, z4;
-  JCOEFPTR inptr;
-  ISLOW_MULT_TYPE *quantptr;
-  int *wsptr;
-  _JSAMPROW outptr;
-  _JSAMPLE *range_limit = IDCT_range_limit(cinfo);
+  J_IDCT_PTR(JCOEF) inptr;
+  J_IDCT_PTR(ISLOW_MULT_TYPE) quantptr;
+  J_IDCT_PTR(int) wsptr;
+  J_IDCT_OUTPUT_DECLS;
   int ctr;
   int workspace[8 * 16];        /* buffers data between passes */
   SHIFT_TEMPS
@@ -2424,9 +2484,7 @@ _jpeg_idct_16x16(j_decompress_ptr cinfo, jpeg_component_info *compptr,
 
   /* Pass 1: process columns from input, store into work array. */
 
-  inptr = coef_block;
-  quantptr = (ISLOW_MULT_TYPE *)compptr->dct_table;
-  wsptr = workspace;
+  J_IDCT_FORGE_INPUT(cinfo, compptr, coef_block, output_buf, workspace, 16);
   for (ctr = 0; ctr < 8; ctr++, inptr++, quantptr++, wsptr++) {
     /* Even part */
 
@@ -2525,9 +2583,9 @@ _jpeg_idct_16x16(j_decompress_ptr cinfo, jpeg_component_info *compptr,
 
   /* Pass 2: process 16 rows from work array, store into output array. */
 
-  wsptr = workspace;
+  J_IDCT_FORGE_WORKSPACE(workspace);
   for (ctr = 0; ctr < 16; ctr++) {
-    outptr = output_buf[ctr] + output_col;
+    J_IDCT_OUTPUT_ROW(output_view, ctr, output_col, 16);
 
     /* Even part */
 

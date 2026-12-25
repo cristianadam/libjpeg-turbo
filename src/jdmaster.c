@@ -29,6 +29,64 @@
 #endif
 
 
+/* The common record is the ABI prefix of jpeg_decompress_struct. */
+J_UNSAFE static INLINE j_common_ptr
+jdmaster_common(j_decompress_ptr cinfo)
+{
+  return (j_common_ptr)cinfo;
+}
+
+J_UNSAFE static INLINE my_master_ptr
+jdmaster_private_from_pub(struct jpeg_decomp_master *p)
+{
+  /* master points to the public prefix of my_decomp_master. */
+  return (my_master_ptr)p;
+}
+
+#ifdef __SAFE_C__
+#define JDMASTER_ALLOC_RETURN(T) T * __bidi_indexable
+#else
+#define JDMASTER_ALLOC_RETURN(T) T *
+#endif
+
+/* alloc_small returns one untyped allocation; forge its exact element view. */
+J_UNSAFE static INLINE JDMASTER_ALLOC_RETURN(JSAMPLE)
+jdmaster_alloc_8(struct jpeg_memory_mgr *mem, j_common_ptr cinfo, size_t count)
+{
+  void *J_SINGLE p = (*mem->alloc_small)(cinfo, JPOOL_IMAGE,
+                                         count * sizeof(JSAMPLE));
+  return J_FORGE_BIDI(JSAMPLE *, p, count);
+}
+
+J_UNSAFE static INLINE JDMASTER_ALLOC_RETURN(J12SAMPLE)
+jdmaster_alloc_12(struct jpeg_memory_mgr *mem, j_common_ptr cinfo, size_t count)
+{
+  void *J_SINGLE p = (*mem->alloc_small)(cinfo, JPOOL_IMAGE,
+                                         count * sizeof(J12SAMPLE));
+  return J_FORGE_BIDI(J12SAMPLE *, p, count);
+}
+
+#ifdef D_LOSSLESS_SUPPORTED
+J_UNSAFE static INLINE JDMASTER_ALLOC_RETURN(J16SAMPLE)
+jdmaster_alloc_16(struct jpeg_memory_mgr *mem, j_common_ptr cinfo, size_t count)
+{
+  void *J_SINGLE p = (*mem->alloc_small)(cinfo, JPOOL_IMAGE,
+                                         count * sizeof(J16SAMPLE));
+  return J_FORGE_BIDI(J16SAMPLE *, p, count);
+}
+#endif
+
+#undef ERREXIT
+#define ERREXIT(cinfo, code) \
+  ((cinfo)->err->msg_code = (code), \
+   (*(cinfo)->err->error_exit) (jdmaster_common(cinfo)))
+#undef ERREXIT1
+#define ERREXIT1(cinfo, code, p1) \
+  ((cinfo)->err->msg_code = (code), \
+   (cinfo)->err->msg_parm.i[0] = (p1), \
+   (*(cinfo)->err->error_exit) (jdmaster_common(cinfo)))
+
+
 /*
  * Determine whether merged upsample/color conversion should be used.
  * CRUCIAL: this must match the actual capabilities of jdmerge.c!
@@ -38,6 +96,12 @@ LOCAL(boolean)
 use_merged_upsample(j_decompress_ptr cinfo)
 {
 #ifdef UPSAMPLE_MERGING_SUPPORTED
+  jpeg_component_info *J_NULLABLE comp_info_single = cinfo->comp_info;
+#ifdef __SAFE_C__
+  jpeg_component_info * __bidi_indexable comp_info;
+#else
+  jpeg_component_info *comp_info;
+#endif
   /* Colorspace conversion is not supported with lossless JPEG images */
   if (cinfo->master->lossless)
     return FALSE;
@@ -64,18 +128,24 @@ use_merged_upsample(j_decompress_ptr cinfo)
       (cinfo->out_color_space != JCS_RGB565 &&
        cinfo->out_color_components != rgb_pixelsize[cinfo->out_color_space]))
     return FALSE;
+  if (comp_info_single == NULL)
+    return FALSE;
+  /* The merged path requires exactly three SOF components. */
+  J_UNSAFE_BEGIN
+  comp_info = J_FORGE_BIDI(jpeg_component_info *, comp_info_single, 3);
+  J_UNSAFE_END;
   /* and it only handles 2h1v or 2h2v sampling ratios */
-  if (cinfo->comp_info[0].h_samp_factor != 2 ||
-      cinfo->comp_info[1].h_samp_factor != 1 ||
-      cinfo->comp_info[2].h_samp_factor != 1 ||
-      cinfo->comp_info[0].v_samp_factor >  2 ||
-      cinfo->comp_info[1].v_samp_factor != 1 ||
-      cinfo->comp_info[2].v_samp_factor != 1)
+  if (comp_info[0].h_samp_factor != 2 ||
+      comp_info[1].h_samp_factor != 1 ||
+      comp_info[2].h_samp_factor != 1 ||
+      comp_info[0].v_samp_factor >  2 ||
+      comp_info[1].v_samp_factor != 1 ||
+      comp_info[2].v_samp_factor != 1)
     return FALSE;
   /* furthermore, it doesn't work if we've scaled the IDCTs differently */
-  if (cinfo->comp_info[0]._DCT_scaled_size != cinfo->_min_DCT_scaled_size ||
-      cinfo->comp_info[1]._DCT_scaled_size != cinfo->_min_DCT_scaled_size ||
-      cinfo->comp_info[2]._DCT_scaled_size != cinfo->_min_DCT_scaled_size)
+  if (comp_info[0]._DCT_scaled_size != cinfo->_min_DCT_scaled_size ||
+      comp_info[1]._DCT_scaled_size != cinfo->_min_DCT_scaled_size ||
+      comp_info[2]._DCT_scaled_size != cinfo->_min_DCT_scaled_size)
     return FALSE;
   /* ??? also need to test for upsample-time rescaling, when & if supported */
   return TRUE;                  /* by golly, it'll work... */
@@ -103,7 +173,14 @@ jpeg_core_output_dimensions(j_decompress_ptr cinfo)
 {
 #ifdef IDCT_SCALING_SUPPORTED
   int ci;
+  jpeg_component_info *J_NULLABLE comp_info_single = cinfo->comp_info;
+#ifdef __SAFE_C__
+  jpeg_component_info * __bidi_indexable comp_info;
+  jpeg_component_info * __bidi_indexable compptr;
+#else
+  jpeg_component_info *comp_info;
   jpeg_component_info *compptr;
+#endif
 
   if (!cinfo->master->lossless) {
     /* Compute actual output image dimensions and DCT scaling choices. */
@@ -237,11 +314,20 @@ jpeg_core_output_dimensions(j_decompress_ptr cinfo)
       cinfo->_min_DCT_v_scaled_size = 16;
     }
 
-    /* Recompute dimensions of components */
-    for (ci = 0, compptr = cinfo->comp_info; ci < cinfo->num_components;
-         ci++, compptr++) {
-      compptr->_DCT_h_scaled_size = cinfo->_min_DCT_h_scaled_size;
-      compptr->_DCT_v_scaled_size = cinfo->_min_DCT_v_scaled_size;
+    if (cinfo->num_components > 0) {
+      if (comp_info_single == NULL)
+        J_SAFE_ABORT();
+      /* SOF allocated exactly num_components component descriptors. */
+      J_UNSAFE_BEGIN
+      comp_info = J_FORGE_BIDI(jpeg_component_info *, comp_info_single,
+                               cinfo->num_components);
+      J_UNSAFE_END;
+      /* Recompute dimensions of components */
+      for (ci = 0; ci < cinfo->num_components; ci++) {
+        compptr = comp_info + ci;
+        compptr->_DCT_h_scaled_size = cinfo->_min_DCT_h_scaled_size;
+        compptr->_DCT_v_scaled_size = cinfo->_min_DCT_v_scaled_size;
+      }
     }
   } else
 #endif /* !IDCT_SCALING_SUPPORTED */
@@ -269,7 +355,14 @@ jpeg_calc_output_dimensions(j_decompress_ptr cinfo)
 {
 #ifdef IDCT_SCALING_SUPPORTED
   int ci;
+  jpeg_component_info *J_NULLABLE comp_info_single = cinfo->comp_info;
+#ifdef __SAFE_C__
+  jpeg_component_info * __bidi_indexable comp_info;
+  jpeg_component_info * __bidi_indexable compptr;
+#else
+  jpeg_component_info *comp_info;
   jpeg_component_info *compptr;
+#endif
 #endif
 
   /* Prevent application from calling me at wrong times */
@@ -281,14 +374,21 @@ jpeg_calc_output_dimensions(j_decompress_ptr cinfo)
 
 #ifdef IDCT_SCALING_SUPPORTED
 
-  if (!cinfo->master->lossless) {
+  if (!cinfo->master->lossless && cinfo->num_components > 0) {
+    if (comp_info_single == NULL)
+      J_SAFE_ABORT();
+    /* SOF allocated exactly num_components component descriptors. */
+    J_UNSAFE_BEGIN
+    comp_info = J_FORGE_BIDI(jpeg_component_info *, comp_info_single,
+                             cinfo->num_components);
+    J_UNSAFE_END;
     /* In selecting the actual DCT scaling for each component, we try to
      * scale up the chroma components via IDCT scaling rather than upsampling.
      * This saves time if the upsampler gets to use 1:1 scaling.
      * Note this code adapts subsampling ratios which are powers of 2.
      */
-    for (ci = 0, compptr = cinfo->comp_info; ci < cinfo->num_components;
-         ci++, compptr++) {
+    for (ci = 0; ci < cinfo->num_components; ci++) {
+      compptr = comp_info + ci;
       int ssize = cinfo->_min_DCT_scaled_size;
       while (ssize < DCTSIZE &&
              ((cinfo->max_h_samp_factor * cinfo->_min_DCT_scaled_size) %
@@ -307,8 +407,8 @@ jpeg_calc_output_dimensions(j_decompress_ptr cinfo)
     /* Recompute downsampled dimensions of components;
      * application needs to know these if using raw downsampled data.
      */
-    for (ci = 0, compptr = cinfo->comp_info; ci < cinfo->num_components;
-         ci++, compptr++) {
+    for (ci = 0; ci < cinfo->num_components; ci++) {
+      compptr = comp_info + ci;
       /* Size in samples, after IDCT scaling */
       compptr->downsampled_width = (JDIMENSION)
         jdiv_round_up((long)cinfo->image_width *
@@ -418,17 +518,26 @@ LOCAL(void)
 prepare_range_limit_table(j_decompress_ptr cinfo)
 /* Allocate and fill in the sample_range_limit table */
 {
-  JSAMPLE *table;
-  J12SAMPLE *table12;
+  struct jpeg_memory_mgr *mem = cinfo->mem;
+  JDMASTER_ALLOC_RETURN(JSAMPLE) table;
+  JDMASTER_ALLOC_RETURN(J12SAMPLE) table12;
 #ifdef D_LOSSLESS_SUPPORTED
-  J16SAMPLE *table16;
+  JDMASTER_ALLOC_RETURN(J16SAMPLE) table16;
+#endif
+#ifdef __SAFE_C__
+  void * __bidi_indexable range_dst_view;
+  const void * __bidi_indexable range_src_view;
+#else
+  void *range_dst_view;
+  const void *range_src_view;
 #endif
   int i;
 
+  if (mem == NULL)
+    J_SAFE_ABORT();
   if (cinfo->data_precision <= 8) {
-    table = (JSAMPLE *)
-      (*cinfo->mem->alloc_small) ((j_common_ptr)cinfo, JPOOL_IMAGE,
-                  (5 * (MAXJSAMPLE + 1) + CENTERJSAMPLE) * sizeof(JSAMPLE));
+    table = jdmaster_alloc_8(mem, jdmaster_common(cinfo),
+                             5 * (MAXJSAMPLE + 1) + CENTERJSAMPLE);
     table += (MAXJSAMPLE + 1);  /* allow negative subscripts of simple table */
     cinfo->sample_range_limit = table;
     /* First segment of "simple" table: limit[x] = 0 for x < 0 */
@@ -443,13 +552,17 @@ prepare_range_limit_table(j_decompress_ptr cinfo)
     /* Second half of post-IDCT table */
     memset(table + (2 * (MAXJSAMPLE + 1)), 0,
            (2 * (MAXJSAMPLE + 1) - CENTERJSAMPLE) * sizeof(JSAMPLE));
-    memcpy(table + (4 * (MAXJSAMPLE + 1) - CENTERJSAMPLE),
-           cinfo->sample_range_limit, CENTERJSAMPLE * sizeof(JSAMPLE));
+    J_UNSAFE_BEGIN
+    range_dst_view = J_FORGE_BYTES(void *,
+        table + (4 * (MAXJSAMPLE + 1) - CENTERJSAMPLE),
+        CENTERJSAMPLE * sizeof(JSAMPLE));
+    range_src_view = J_FORGE_BYTES(const void *, cinfo->sample_range_limit,
+                                  CENTERJSAMPLE * sizeof(JSAMPLE));
+    memcpy(range_dst_view, range_src_view, CENTERJSAMPLE * sizeof(JSAMPLE));
+    J_UNSAFE_END;
   } else if (cinfo->data_precision <= 12) {
-    table12 = (J12SAMPLE *)
-      (*cinfo->mem->alloc_small) ((j_common_ptr)cinfo, JPOOL_IMAGE,
-                  (5 * (MAXJ12SAMPLE + 1) + CENTERJ12SAMPLE) *
-                  sizeof(J12SAMPLE));
+    table12 = jdmaster_alloc_12(mem, jdmaster_common(cinfo),
+                                5 * (MAXJ12SAMPLE + 1) + CENTERJ12SAMPLE);
     table12 += (MAXJ12SAMPLE + 1);  /* allow negative subscripts of simple
                                        table */
     cinfo->sample_range_limit = (JSAMPLE *)table12;
@@ -466,14 +579,19 @@ prepare_range_limit_table(j_decompress_ptr cinfo)
     /* Second half of post-IDCT table */
     memset(table12 + (2 * (MAXJ12SAMPLE + 1)), 0,
            (2 * (MAXJ12SAMPLE + 1) - CENTERJ12SAMPLE) * sizeof(J12SAMPLE));
-    memcpy(table12 + (4 * (MAXJ12SAMPLE + 1) - CENTERJ12SAMPLE),
-           cinfo->sample_range_limit, CENTERJ12SAMPLE * sizeof(J12SAMPLE));
+    J_UNSAFE_BEGIN
+    range_dst_view = J_FORGE_BYTES(void *,
+        table12 + (4 * (MAXJ12SAMPLE + 1) - CENTERJ12SAMPLE),
+        CENTERJ12SAMPLE * sizeof(J12SAMPLE));
+    range_src_view = J_FORGE_BYTES(const void *, cinfo->sample_range_limit,
+                                  CENTERJ12SAMPLE * sizeof(J12SAMPLE));
+    memcpy(range_dst_view, range_src_view,
+           CENTERJ12SAMPLE * sizeof(J12SAMPLE));
+    J_UNSAFE_END;
   } else {
 #ifdef D_LOSSLESS_SUPPORTED
-    table16 = (J16SAMPLE *)
-      (*cinfo->mem->alloc_small) ((j_common_ptr)cinfo, JPOOL_IMAGE,
-                  (5 * (MAXJ16SAMPLE + 1) + CENTERJ16SAMPLE) *
-                  sizeof(J16SAMPLE));
+    table16 = jdmaster_alloc_16(mem, jdmaster_common(cinfo),
+                                5 * (MAXJ16SAMPLE + 1) + CENTERJ16SAMPLE);
     table16 += (MAXJ16SAMPLE + 1);  /* allow negative subscripts of simple
                                        table */
     cinfo->sample_range_limit = (JSAMPLE *)table16;
@@ -490,8 +608,15 @@ prepare_range_limit_table(j_decompress_ptr cinfo)
     /* Second half of post-IDCT table */
     memset(table16 + (2 * (MAXJ16SAMPLE + 1)), 0,
            (2 * (MAXJ16SAMPLE + 1) - CENTERJ16SAMPLE) * sizeof(J16SAMPLE));
-    memcpy(table16 + (4 * (MAXJ16SAMPLE + 1) - CENTERJ16SAMPLE),
-           cinfo->sample_range_limit, CENTERJ16SAMPLE * sizeof(J16SAMPLE));
+    J_UNSAFE_BEGIN
+    range_dst_view = J_FORGE_BYTES(void *,
+        table16 + (4 * (MAXJ16SAMPLE + 1) - CENTERJ16SAMPLE),
+        CENTERJ16SAMPLE * sizeof(J16SAMPLE));
+    range_src_view = J_FORGE_BYTES(const void *, cinfo->sample_range_limit,
+                                  CENTERJ16SAMPLE * sizeof(J16SAMPLE));
+    memcpy(range_dst_view, range_src_view,
+           CENTERJ16SAMPLE * sizeof(J16SAMPLE));
+    J_UNSAFE_END;
 #else
     ERREXIT1(cinfo, JERR_BAD_PRECISION, cinfo->data_precision);
 #endif
@@ -513,7 +638,7 @@ prepare_range_limit_table(j_decompress_ptr cinfo)
 LOCAL(void)
 master_selection(j_decompress_ptr cinfo)
 {
-  my_master_ptr master = (my_master_ptr)cinfo->master;
+  my_master_ptr master = jdmaster_private_from_pub(cinfo->master);
   boolean use_c_buffer;
   long samplesperrow;
   JDIMENSION jd_samplesperrow;
@@ -558,8 +683,11 @@ master_selection(j_decompress_ptr cinfo)
   master->using_merged_upsample = use_merged_upsample(cinfo);
 
   /* Color quantizer selection */
+  /* These private fields are optional until a quantizer is selected. */
+  J_UNSAFE_BEGIN
   master->quantizer_1pass = NULL;
   master->quantizer_2pass = NULL;
+  J_UNSAFE_END;
   /* No mode changes if not using buffered-image mode. */
   if (!cinfo->quantize_colors || !cinfo->buffered_image) {
     cinfo->enable_1pass_quant = FALSE;
@@ -592,6 +720,8 @@ master_selection(j_decompress_ptr cinfo)
         j12init_1pass_quantizer(cinfo);
       else
         ERREXIT1(cinfo, JERR_BAD_PRECISION, cinfo->data_precision);
+      if (cinfo->cquantize == NULL)
+        J_SAFE_ABORT();
       master->quantizer_1pass = cinfo->cquantize;
 #else
       ERREXIT(cinfo, JERR_NOT_COMPILED);
@@ -607,6 +737,8 @@ master_selection(j_decompress_ptr cinfo)
         j12init_2pass_quantizer(cinfo);
       else
         ERREXIT1(cinfo, JERR_BAD_PRECISION, cinfo->data_precision);
+      if (cinfo->cquantize == NULL)
+        J_SAFE_ABORT();
       master->quantizer_2pass = cinfo->cquantize;
 #else
       ERREXIT(cinfo, JERR_NOT_COMPILED);
@@ -744,7 +876,9 @@ master_selection(j_decompress_ptr cinfo)
   }
 
   /* We can now tell the memory manager to allocate virtual arrays. */
-  (*cinfo->mem->realize_virt_arrays) ((j_common_ptr)cinfo);
+  if (cinfo->mem == NULL)
+    J_SAFE_ABORT();
+  (*cinfo->mem->realize_virt_arrays) (jdmaster_common(cinfo));
 
   /* Initialize input side of decompressor to consume first scan. */
   (*cinfo->inputctl->start_input_pass) (cinfo);
@@ -795,12 +929,14 @@ master_selection(j_decompress_ptr cinfo)
 METHODDEF(void)
 prepare_for_output_pass(j_decompress_ptr cinfo)
 {
-  my_master_ptr master = (my_master_ptr)cinfo->master;
+  my_master_ptr master = jdmaster_private_from_pub(cinfo->master);
 
   if (master->pub.is_dummy_pass) {
 #ifdef QUANT_2PASS_SUPPORTED
     /* Final pass of 2-pass quantization */
     master->pub.is_dummy_pass = FALSE;
+    if (cinfo->cquantize == NULL)
+      J_SAFE_ABORT();
     (*cinfo->cquantize->start_pass) (cinfo, FALSE);
     (*cinfo->post->start_pass) (cinfo, JBUF_CRANK_DEST);
     (*cinfo->main->start_pass) (cinfo, JBUF_CRANK_DEST);
@@ -822,11 +958,17 @@ prepare_for_output_pass(j_decompress_ptr cinfo)
     (*cinfo->idct->start_pass) (cinfo);
     (*cinfo->coef->start_output_pass) (cinfo);
     if (!cinfo->raw_data_out) {
-      if (!master->using_merged_upsample)
+      if (!master->using_merged_upsample) {
+        if (cinfo->cconvert == NULL)
+          J_SAFE_ABORT();
         (*cinfo->cconvert->start_pass) (cinfo);
+      }
       (*cinfo->upsample->start_pass) (cinfo);
-      if (cinfo->quantize_colors)
+      if (cinfo->quantize_colors) {
+        if (cinfo->cquantize == NULL)
+          J_SAFE_ABORT();
         (*cinfo->cquantize->start_pass) (cinfo, master->pub.is_dummy_pass);
+      }
       (*cinfo->post->start_pass) (cinfo,
             (master->pub.is_dummy_pass ? JBUF_SAVE_AND_PASS : JBUF_PASS_THRU));
       (*cinfo->main->start_pass) (cinfo, JBUF_PASS_THRU);
@@ -855,7 +997,7 @@ prepare_for_output_pass(j_decompress_ptr cinfo)
 METHODDEF(void)
 finish_output_pass(j_decompress_ptr cinfo)
 {
-  my_master_ptr master = (my_master_ptr)cinfo->master;
+  my_master_ptr master = jdmaster_private_from_pub(cinfo->master);
 
   if (cinfo->quantize_colors)
     (*cinfo->cquantize->finish_pass) (cinfo);
@@ -872,7 +1014,7 @@ finish_output_pass(j_decompress_ptr cinfo)
 GLOBAL(void)
 jpeg_new_colormap(j_decompress_ptr cinfo)
 {
-  my_master_ptr master = (my_master_ptr)cinfo->master;
+  my_master_ptr master = jdmaster_private_from_pub(cinfo->master);
 
   /* Prevent application from calling me at wrong times */
   if (cinfo->global_state != DSTATE_BUFIMAGE)
@@ -900,7 +1042,7 @@ jpeg_new_colormap(j_decompress_ptr cinfo)
 GLOBAL(void)
 jinit_master_decompress(j_decompress_ptr cinfo)
 {
-  my_master_ptr master = (my_master_ptr)cinfo->master;
+  my_master_ptr master = jdmaster_private_from_pub(cinfo->master);
 
 #ifdef WITH_PROFILE
   master->pub.total_start = getTime();

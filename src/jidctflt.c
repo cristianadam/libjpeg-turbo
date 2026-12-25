@@ -85,6 +85,49 @@
   (((FAST_FLOAT)(coef)) * (quantval) * scaling_factor)
 #endif
 
+#ifdef __SAFE_C__
+typedef FLOAT_MULT_TYPE * __bidi_indexable jidctflt_quant_view;
+typedef _JSAMPLE * __bidi_indexable jidctflt_range_view;
+#else
+typedef FLOAT_MULT_TYPE *jidctflt_quant_view;
+typedef _JSAMPLE *jidctflt_range_view;
+#endif
+
+/* dct_table is a component-owned array of 64 FLOAT_MULT_TYPE entries.  The
+ * void* cast is confined to this helper; no pointer is forged by the cast. */
+J_UNSAFE static INLINE jidctflt_quant_view
+jidctflt_quant_table(void *p)
+{
+  if (p == NULL)
+    J_SAFE_ABORT();
+#ifdef __SAFE_C__
+  void * __bidi_indexable view;
+  view = J_FORGE_BYTES(void *, p, DCTSIZE2 * sizeof(FLOAT_MULT_TYPE));
+  return (jidctflt_quant_view)view;
+#else
+  return (FLOAT_MULT_TYPE *)p;
+#endif
+}
+
+/* sample_range_limit is the public byte/sample pointer to a library-owned
+ * range table.  Launder its address only to recover the table base, then
+ * forge the complete remaining range-table view in _JSAMPLE units. */
+J_UNSAFE static INLINE jidctflt_range_view
+jidctflt_range_table(j_decompress_ptr cinfo)
+{
+  if (cinfo->sample_range_limit == NULL)
+    J_SAFE_ABORT();
+#ifdef __SAFE_C__
+  _JSAMPLE *base;
+  base = J_FORGE_SINGLE(_JSAMPLE *,
+      (void *)(intptr_t)cinfo->sample_range_limit);
+  return J_FORGE_BYTES(_JSAMPLE *, base,
+      (4 * (_MAXJSAMPLE + 1) + _CENTERJSAMPLE) * sizeof(_JSAMPLE));
+#else
+  return (_JSAMPLE *)cinfo->sample_range_limit;
+#endif
+}
+
 
 /*
  * Perform dequantization and inverse DCT on one block of coefficients.
@@ -98,11 +141,23 @@ _jpeg_idct_float(j_decompress_ptr cinfo, jpeg_component_info *compptr,
   FAST_FLOAT tmp0, tmp1, tmp2, tmp3, tmp4, tmp5, tmp6, tmp7;
   FAST_FLOAT tmp10, tmp11, tmp12, tmp13;
   FAST_FLOAT z5, z10, z11, z12, z13;
+#ifdef __SAFE_C__
+  JCOEF * __bidi_indexable inptr;
+  FLOAT_MULT_TYPE * __bidi_indexable quantptr;
+  FAST_FLOAT * __bidi_indexable wsptr;
+  _JSAMPROW * __bidi_indexable output_view;
+  _JSAMPLE * __bidi_indexable outview;
+  _JSAMPLE * __bidi_indexable outptr;
+  _JSAMPLE * __bidi_indexable range_limit;
+#else
   JCOEFPTR inptr;
   FLOAT_MULT_TYPE *quantptr;
   FAST_FLOAT *wsptr;
+  _JSAMPROW *output_view;
   _JSAMPROW outptr;
-  _JSAMPLE *range_limit = (_JSAMPLE *)cinfo->sample_range_limit;
+  _JSAMPLE *outview;
+  _JSAMPLE *range_limit = IDCT_range_limit(cinfo);
+#endif
   int ctr;
   FAST_FLOAT workspace[DCTSIZE2]; /* buffers data between passes */
 #define _0_125  ((FLOAT_MULT_TYPE)0.125)
@@ -110,9 +165,16 @@ _jpeg_idct_float(j_decompress_ptr cinfo, jpeg_component_info *compptr,
 
   /* Pass 1: process columns from input, store into work array. */
 
-  inptr = coef_block;
-  quantptr = (FLOAT_MULT_TYPE *)compptr->dct_table;
-  wsptr = workspace;
+  /* The API supplies a 64-coefficient block and a 64-entry quantizer.
+   * The range table has four post-IDCT segments after this pointer. */
+  quantptr = jidctflt_quant_table(compptr->dct_table);
+  range_limit = jidctflt_range_table(cinfo);
+  J_UNSAFE_BEGIN
+  inptr = J_FORGE_BYTES(JCOEF *, coef_block, DCTSIZE2 * sizeof(JCOEF));
+  output_view = J_FORGE_BYTES(_JSAMPROW *, output_buf,
+                             DCTSIZE * sizeof(_JSAMPROW));
+  wsptr = J_FORGE_BYTES(FAST_FLOAT *, workspace, sizeof(workspace));
+  J_UNSAFE_END;
   for (ctr = DCTSIZE; ctr > 0; ctr--) {
     /* Due to quantization, we will usually find that many of the input
      * coefficients are zero, especially the AC terms.  We can exploit this
@@ -203,9 +265,15 @@ _jpeg_idct_float(j_decompress_ptr cinfo, jpeg_component_info *compptr,
 
   /* Pass 2: process rows from work array, store into output array. */
 
-  wsptr = workspace;
+  J_UNSAFE_BEGIN
+  wsptr = J_FORGE_BYTES(FAST_FLOAT *, workspace, sizeof(workspace));
+  J_UNSAFE_END;
   for (ctr = 0; ctr < DCTSIZE; ctr++) {
-    outptr = output_buf[ctr] + output_col;
+    J_UNSAFE_BEGIN
+    outview = J_FORGE_BYTES(_JSAMPLE *, output_view[ctr],
+                           (output_col + DCTSIZE) * sizeof(_JSAMPLE));
+    J_UNSAFE_END;
+    outptr = outview + output_col;
     /* Rows of zeroes can be exploited in the same way as we did with columns.
      * However, the column calculation has created many nonzero AC terms, so
      * the simplification applies less often (typically 5% to 10% of the time).

@@ -36,10 +36,13 @@
  * The equivalent scalar C function convsamp() can be found in jcdctmgr.c.
  */
 
-HIDDEN void
-jsimd_convsamp_neon(JSAMPARRAY sample_data, JDIMENSION start_col,
-                    DCTELEM *workspace)
+HIDDEN J_SIMD_UNSAFE void
+jsimd_convsamp_neon(JSAMPARRAY sample_data_arg, JDIMENSION start_col,
+                    DCTELEM *workspace_arg)
 {
+  /* Eight input rows and one complete DCT workspace are supplied. */
+  jsimd_rows sample_data = (jsimd_rows)(void *)sample_data_arg;
+  jsimd_dct_elem workspace = workspace_arg;
   uint8x8_t samp_row0 = vld1_u8(sample_data[0] + start_col);
   uint8x8_t samp_row1 = vld1_u8(sample_data[1] + start_col);
   uint8x8_t samp_row2 = vld1_u8(sample_data[2] + start_col);
@@ -86,13 +89,18 @@ jsimd_convsamp_neon(JSAMPARRAY sample_data, JDIMENSION start_col,
  * The equivalent scalar C function quantize() can be found in jcdctmgr.c.
  */
 
-HIDDEN void
-jsimd_quantize_neon(JCOEFPTR coef_block, DCTELEM *divisors, DCTELEM *workspace)
+HIDDEN J_SIMD_UNSAFE void
+jsimd_quantize_neon(JCOEFPTR coef_block_arg, DCTELEM *divisors_arg,
+                    DCTELEM *workspace_arg)
 {
-  JCOEFPTR out_ptr = coef_block;
-  UDCTELEM *recip_ptr = (UDCTELEM *)divisors;
-  UDCTELEM *corr_ptr = (UDCTELEM *)divisors + DCTSIZE2;
-  DCTELEM *shift_ptr = divisors + 3 * DCTSIZE2;
+  /* The core supplies a coefficient block, quantizer, and DCT workspace. */
+  jsimd_coef coef_block = coef_block_arg;
+  jsimd_dct_elem divisors = divisors_arg;
+  jsimd_dct_elem workspace = workspace_arg;
+  jsimd_coef out_ptr = coef_block;
+  jsimd_udct_elem recip_ptr = (jsimd_udct_elem)divisors;
+  jsimd_udct_elem corr_ptr = (jsimd_udct_elem)divisors + DCTSIZE2;
+  jsimd_dct_elem shift_ptr = divisors + 3 * DCTSIZE2;
   int i;
 
 #if defined(__clang__) && SIMD_ARCHITECTURE == ARM64

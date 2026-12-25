@@ -298,6 +298,16 @@ if(BITS EQUAL 32)
     return()
   endif()
 endif()
+# Safe C 0.5.28 can compile these builtins only inside an audited
+# function-level __unsafe kernel.  The generic probes below are intentionally
+# ordinary C and therefore fail under Safe C even though the ported kernels
+# are supported.  On ARM64 Safe C, record the capabilities directly; the
+# front-end gate and object builds still check every actual kernel.
+if(CMAKE_C_COMPILER MATCHES "safecc" AND BITS EQUAL 64)
+  set(HAVE_VLD1_S16_X3 1 CACHE INTERNAL "" FORCE)
+  set(HAVE_VLD1_U16_X2 1 CACHE INTERNAL "" FORCE)
+  set(HAVE_VLD1Q_U8_X4 1 CACHE INTERNAL "" FORCE)
+else()
 check_c_source_compiles("
   #include <arm_neon.h>
   int main(int argc, char **argv) {
@@ -331,6 +341,7 @@ check_c_source_compiles("
     vst4q_u8(input, output);
     return (int)input[0];
   }" HAVE_VLD1Q_U8_X4)
+endif()
 if(BITS EQUAL 32)
   unset(CMAKE_REQUIRED_FLAGS)
 endif()

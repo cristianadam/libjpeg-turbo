@@ -23,6 +23,47 @@
 #include "jinclude.h"
 #include "jpeglib.h"
 
+/* The public common record is the ABI prefix of the compressor record. */
+J_UNSAFE static INLINE j_common_ptr
+jcarith_common(const void *p)
+{
+  return (j_common_ptr)p;
+}
+
+static INLINE jpeg_component_info *
+jcarith_component(jpeg_component_info *J_NULLABLE p)
+{
+  if (p == NULL)
+    J_SAFE_ABORT();
+  return p;
+}
+
+static INLINE struct jpeg_memory_mgr *
+jcarith_memory(j_compress_ptr cinfo)
+{
+  if (cinfo->mem == NULL)
+    J_SAFE_ABORT();
+  return cinfo->mem;
+}
+
+static INLINE struct jpeg_destination_mgr *
+jcarith_destination(j_compress_ptr cinfo)
+{
+  if (cinfo->dest == NULL)
+    J_SAFE_ABORT();
+  return cinfo->dest;
+}
+
+#undef ERREXIT
+#define ERREXIT(cinfo, code) \
+  ((cinfo)->err->msg_code = (code), \
+   (*(cinfo)->err->error_exit) (jcarith_common(cinfo)))
+#undef ERREXIT1
+#define ERREXIT1(cinfo, code, p1) \
+  ((cinfo)->err->msg_code = (code), \
+   (cinfo)->err->msg_parm.i[0] = (p1), \
+   (*(cinfo)->err->error_exit) (jcarith_common(cinfo)))
+
 
 /* Expanded entropy encoder object for arithmetic encoding. */
 
@@ -44,14 +85,131 @@ typedef struct {
   int next_restart_num;         /* next restart number to write (0-7) */
 
   /* Pointers to statistics areas (these workspaces have image lifespan) */
-  unsigned char *dc_stats[NUM_ARITH_TBLS];
-  unsigned char *ac_stats[NUM_ARITH_TBLS];
+  unsigned char *J_NULLABLE dc_stats[NUM_ARITH_TBLS];
+  unsigned char *J_NULLABLE ac_stats[NUM_ARITH_TBLS];
 
   /* Statistics bin for coding with fixed probability 0.5 */
   unsigned char fixed_bin[4];
 } arith_entropy_encoder;
 
 typedef arith_entropy_encoder *arith_entropy_ptr;
+
+#ifdef __SAFE_C__
+typedef arith_entropy_encoder * __bidi_indexable jcarith_entropy_ptr;
+typedef JBLOCKROW * __bidi_indexable jcarith_mcu_ptr;
+typedef JCOEF * __bidi_indexable jcarith_block_ptr;
+typedef unsigned char * __bidi_indexable jcarith_stats_ptr;
+typedef JOCTET * __bidi_indexable jcarith_output_ptr;
+typedef const int * __bidi_indexable jcarith_int_ptr;
+typedef const JLONG * __bidi_indexable jcarith_aritab_ptr;
+#else
+typedef arith_entropy_encoder *jcarith_entropy_ptr;
+typedef JBLOCKROW *jcarith_mcu_ptr;
+typedef JCOEF *jcarith_block_ptr;
+typedef unsigned char *jcarith_stats_ptr;
+typedef JOCTET *jcarith_output_ptr;
+typedef const int *jcarith_int_ptr;
+typedef const JLONG *jcarith_aritab_ptr;
+#endif
+
+#define arith_entropy_ptr jcarith_entropy_ptr
+
+J_UNSAFE static INLINE jcarith_entropy_ptr
+jcarith_entropy(j_compress_ptr cinfo)
+{
+#ifdef __SAFE_C__
+  void * __bidi_indexable view;
+  if (cinfo->entropy == NULL)
+    J_SAFE_ABORT();
+  view = J_FORGE_BYTES(void *, cinfo->entropy, sizeof(arith_entropy_encoder));
+  return (jcarith_entropy_ptr)view;
+#else
+  return (jcarith_entropy_ptr)cinfo->entropy;
+#endif
+}
+
+J_UNSAFE static INLINE jcarith_entropy_ptr
+jcarith_entropy_from_void(void *p)
+{
+#ifdef __SAFE_C__
+  void * __bidi_indexable view;
+  view = J_FORGE_BYTES(void *, p, sizeof(arith_entropy_encoder));
+  return (jcarith_entropy_ptr)view;
+#else
+  return (jcarith_entropy_ptr)p;
+#endif
+}
+
+J_UNSAFE static INLINE struct jpeg_entropy_encoder *
+jcarith_entropy_pub(jcarith_entropy_ptr entropy)
+{
+  return (struct jpeg_entropy_encoder *)entropy;
+}
+
+#ifdef __SAFE_C__
+static JOCTET _Thread_local jcarith_empty_output;
+#else
+static JOCTET jcarith_empty_output;
+#endif
+
+J_UNSAFE static INLINE jcarith_output_ptr
+jcarith_output_view(JOCTET *J_NULLABLE p, size_t count)
+{
+  if (p == NULL) {
+    if (count != 0)
+      J_SAFE_ABORT();
+    p = &jcarith_empty_output;
+  }
+  return J_FORGE_BYTES(JOCTET *, p, count);
+}
+
+J_UNSAFE static INLINE JOCTET *
+jcarith_output_single(jcarith_output_ptr p)
+{
+  return J_FORGE_SINGLE(JOCTET *, p);
+}
+
+J_UNSAFE static INLINE jcarith_mcu_ptr
+jcarith_mcu_view(JBLOCKROW *J_NULLABLE p, int count)
+{
+  if (p == NULL || count < 0 || count > D_MAX_BLOCKS_IN_MCU)
+    J_SAFE_ABORT();
+  return J_FORGE_BIDI(JBLOCKROW *, p, (size_t)count);
+}
+
+J_UNSAFE static INLINE jcarith_block_ptr
+jcarith_block_view(JBLOCKROW J_NULLABLE p)
+{
+  if (p == NULL)
+    J_SAFE_ABORT();
+#ifdef __SAFE_C__
+  void * __bidi_indexable view;
+  view = J_FORGE_BYTES(void *, (void *)p, DCTSIZE2 * sizeof(JCOEF));
+  return (jcarith_block_ptr)view;
+#else
+  return (JCOEF *)p;
+#endif
+}
+
+J_UNSAFE static INLINE jcarith_int_ptr
+jcarith_natural_view(void)
+{
+  return J_FORGE_BIDI(const int *, jpeg_natural_order, DCTSIZE2 + 16);
+}
+
+J_UNSAFE static INLINE jcarith_aritab_ptr
+jcarith_aritab_view(void)
+{
+  return J_FORGE_BIDI(const JLONG *, jpeg_aritab, 113 + 1);
+}
+
+J_UNSAFE static INLINE unsigned char *
+jcarith_stats_from_void(void *p)
+{
+  if (p == NULL)
+    J_SAFE_ABORT();
+  return (unsigned char *)p;
+}
 
 /* The following two definitions specify the allocation chunk size
  * for the statistics area.
@@ -68,6 +226,22 @@ typedef arith_entropy_encoder *arith_entropy_ptr;
 
 #define DC_STAT_BINS  64
 #define AC_STAT_BINS  256
+
+J_UNSAFE static INLINE jcarith_stats_ptr
+jcarith_dc_stats(jcarith_entropy_ptr entropy, int tbl)
+{
+  if (tbl < 0 || tbl >= NUM_ARITH_TBLS || entropy->dc_stats[tbl] == NULL)
+    J_SAFE_ABORT();
+  return J_FORGE_BIDI(unsigned char *, entropy->dc_stats[tbl], DC_STAT_BINS);
+}
+
+J_UNSAFE static INLINE jcarith_stats_ptr
+jcarith_ac_stats(jcarith_entropy_ptr entropy, int tbl)
+{
+  if (tbl < 0 || tbl >= NUM_ARITH_TBLS || entropy->ac_stats[tbl] == NULL)
+    J_SAFE_ABORT();
+  return J_FORGE_BIDI(unsigned char *, entropy->ac_stats[tbl], AC_STAT_BINS);
+}
 
 /* NOTE: Uncomment the following #define if you want to use the
  * given formula for calculating the AC conditioning parameter Kx
@@ -122,11 +296,14 @@ LOCAL(void)
 emit_byte(int val, j_compress_ptr cinfo)
 /* Write next output byte; we do not support suspension in this module. */
 {
-  struct jpeg_destination_mgr *dest = cinfo->dest;
+  struct jpeg_destination_mgr *dest = jcarith_destination(cinfo);
+  jcarith_output_ptr output;
 
-  *dest->next_output_byte++ = (JOCTET)val;
+  output = jcarith_output_view(dest->next_output_byte, dest->free_in_buffer);
+  *output++ = (JOCTET)val;
+  dest->next_output_byte = jcarith_output_single(output);
   if (--dest->free_in_buffer == 0)
-    if (!(*dest->empty_output_buffer) (cinfo))
+    if (!(*jcarith_destination(cinfo)->empty_output_buffer) (cinfo))
       ERREXIT(cinfo, JERR_CANT_SUSPEND);
 }
 
@@ -138,7 +315,7 @@ emit_byte(int val, j_compress_ptr cinfo)
 METHODDEF(void)
 finish_pass(j_compress_ptr cinfo)
 {
-  arith_entropy_ptr e = (arith_entropy_ptr)cinfo->entropy;
+  jcarith_entropy_ptr e = jcarith_entropy(cinfo);
   JLONG temp;
 
   /* Section D.1.8: Termination of encoding */
@@ -222,18 +399,19 @@ finish_pass(j_compress_ptr cinfo)
  */
 
 LOCAL(void)
-arith_encode(j_compress_ptr cinfo, unsigned char *st, int val)
+arith_encode(j_compress_ptr cinfo, jcarith_stats_ptr st, int val)
 {
-  register arith_entropy_ptr e = (arith_entropy_ptr)cinfo->entropy;
+  register jcarith_entropy_ptr e = jcarith_entropy(cinfo);
   register unsigned char nl, nm;
   register JLONG qe, temp;
   register int sv;
+  jcarith_aritab_ptr aritab = jcarith_aritab_view();
 
   /* Fetch values from our compact representation of Table D.2:
    * Qe values and probability estimation state machine
    */
   sv = *st;
-  qe = jpeg_aritab[sv & 0x7F];  /* => Qe_Value */
+  qe = aritab[sv & 0x7F];  /* => Qe_Value */
   nl = qe & 0xFF;  qe >>= 8;    /* Next_Index_LPS + Switch_MPS */
   nm = qe & 0xFF;  qe >>= 8;    /* Next_Index_MPS */
 
@@ -324,7 +502,7 @@ arith_encode(j_compress_ptr cinfo, unsigned char *st, int val)
 LOCAL(void)
 emit_restart(j_compress_ptr cinfo, int restart_num)
 {
-  arith_entropy_ptr entropy = (arith_entropy_ptr)cinfo->entropy;
+  jcarith_entropy_ptr entropy = jcarith_entropy(cinfo);
   int ci;
   jpeg_component_info *compptr;
 
@@ -335,17 +513,17 @@ emit_restart(j_compress_ptr cinfo, int restart_num)
 
   /* Re-initialize statistics areas */
   for (ci = 0; ci < cinfo->comps_in_scan; ci++) {
-    compptr = cinfo->cur_comp_info[ci];
+    compptr = jcarith_component(cinfo->cur_comp_info[ci]);
     /* DC needs no table for refinement scan */
     if (cinfo->progressive_mode == 0 || (cinfo->Ss == 0 && cinfo->Ah == 0)) {
-      memset(entropy->dc_stats[compptr->dc_tbl_no], 0, DC_STAT_BINS);
+      memset(jcarith_dc_stats(entropy, compptr->dc_tbl_no), 0, DC_STAT_BINS);
       /* Reset DC predictions to 0 */
       entropy->last_dc_val[ci] = 0;
       entropy->dc_context[ci] = 0;
     }
     /* AC needs no table when not present */
     if (cinfo->progressive_mode == 0 || cinfo->Se) {
-      memset(entropy->ac_stats[compptr->ac_tbl_no], 0, AC_STAT_BINS);
+      memset(jcarith_ac_stats(entropy, compptr->ac_tbl_no), 0, AC_STAT_BINS);
     }
   }
 
@@ -367,9 +545,10 @@ emit_restart(j_compress_ptr cinfo, int restart_num)
 METHODDEF(boolean)
 encode_mcu_DC_first(j_compress_ptr cinfo, JBLOCKROW *MCU_data)
 {
-  arith_entropy_ptr entropy = (arith_entropy_ptr)cinfo->entropy;
-  JBLOCKROW block;
-  unsigned char *st;
+  jcarith_entropy_ptr entropy = jcarith_entropy(cinfo);
+  jcarith_mcu_ptr mcu_data = jcarith_mcu_view(MCU_data, cinfo->blocks_in_MCU);
+  jcarith_block_ptr block;
+  jcarith_stats_ptr st;
   int blkn, ci, tbl;
   int v, v2, m;
   ISHIFT_TEMPS
@@ -387,19 +566,19 @@ encode_mcu_DC_first(j_compress_ptr cinfo, JBLOCKROW *MCU_data)
 
   /* Encode the MCU data blocks */
   for (blkn = 0; blkn < cinfo->blocks_in_MCU; blkn++) {
-    block = MCU_data[blkn];
+    block = jcarith_block_view(mcu_data[blkn]);
     ci = cinfo->MCU_membership[blkn];
-    tbl = cinfo->cur_comp_info[ci]->dc_tbl_no;
+    tbl = jcarith_component(cinfo->cur_comp_info[ci])->dc_tbl_no;
 
     /* Compute the DC value after the required point transform by Al.
      * This is simply an arithmetic right shift.
      */
-    m = IRIGHT_SHIFT((int)((*block)[0]), cinfo->Al);
+    m = IRIGHT_SHIFT((int)(block[0]), cinfo->Al);
 
     /* Sections F.1.4.1 & F.1.4.4.1: Encoding of DC coefficients */
 
     /* Table F.4: Point to statistics bin S0 for DC coefficient coding */
-    st = entropy->dc_stats[tbl] + entropy->dc_context[ci];
+    st = jcarith_dc_stats(entropy, tbl) + entropy->dc_context[ci];
 
     /* Figure F.4: Encode_DC_DIFF */
     if ((v = m - entropy->last_dc_val[ci]) == 0) {
@@ -426,7 +605,7 @@ encode_mcu_DC_first(j_compress_ptr cinfo, JBLOCKROW *MCU_data)
         arith_encode(cinfo, st, 1);
         m = 1;
         v2 = v;
-        st = entropy->dc_stats[tbl] + 20; /* Table F.4: X1 = 20 */
+        st = jcarith_dc_stats(entropy, tbl) + 20; /* Table F.4: X1 = 20 */
         while (v2 >>= 1) {
           arith_encode(cinfo, st, 1);
           m <<= 1;
@@ -458,9 +637,11 @@ encode_mcu_DC_first(j_compress_ptr cinfo, JBLOCKROW *MCU_data)
 METHODDEF(boolean)
 encode_mcu_AC_first(j_compress_ptr cinfo, JBLOCKROW *MCU_data)
 {
-  arith_entropy_ptr entropy = (arith_entropy_ptr)cinfo->entropy;
-  JBLOCKROW block;
-  unsigned char *st;
+  jcarith_entropy_ptr entropy = jcarith_entropy(cinfo);
+  jcarith_mcu_ptr mcu_data = jcarith_mcu_view(MCU_data, cinfo->blocks_in_MCU);
+  jcarith_block_ptr block;
+  jcarith_int_ptr natural_order = jcarith_natural_view();
+  jcarith_stats_ptr st;
   int tbl, k, ke;
   int v, v2, m;
 
@@ -476,8 +657,8 @@ encode_mcu_AC_first(j_compress_ptr cinfo, JBLOCKROW *MCU_data)
   }
 
   /* Encode the MCU data block */
-  block = MCU_data[0];
-  tbl = cinfo->cur_comp_info[0]->ac_tbl_no;
+  block = jcarith_block_view(mcu_data[0]);
+  tbl = jcarith_component(cinfo->cur_comp_info[0])->ac_tbl_no;
 
   /* Sections F.1.4.2 & F.1.4.4.2: Encoding of AC coefficients */
 
@@ -487,7 +668,7 @@ encode_mcu_AC_first(j_compress_ptr cinfo, JBLOCKROW *MCU_data)
      * is an integer division with rounding towards 0.  To do this portably
      * in C, we shift after obtaining the absolute value.
      */
-    if ((v = (*block)[jpeg_natural_order[ke]]) >= 0) {
+    if ((v = block[natural_order[ke]]) >= 0) {
       if (v >>= cinfo->Al) break;
     } else {
       v = -v;
@@ -496,10 +677,10 @@ encode_mcu_AC_first(j_compress_ptr cinfo, JBLOCKROW *MCU_data)
 
   /* Figure F.5: Encode_AC_Coefficients */
   for (k = cinfo->Ss; k <= ke; k++) {
-    st = entropy->ac_stats[tbl] + 3 * (k - 1);
+    st = jcarith_ac_stats(entropy, tbl) + 3 * (k - 1);
     arith_encode(cinfo, st, 0);         /* EOB decision */
     for (;;) {
-      if ((v = (*block)[jpeg_natural_order[k]]) >= 0) {
+      if ((v = block[natural_order[k]]) >= 0) {
         if (v >>= cinfo->Al) {
           arith_encode(cinfo, st + 1, 1);
           arith_encode(cinfo, entropy->fixed_bin, 0);
@@ -525,7 +706,7 @@ encode_mcu_AC_first(j_compress_ptr cinfo, JBLOCKROW *MCU_data)
       if (v2 >>= 1) {
         arith_encode(cinfo, st, 1);
         m <<= 1;
-        st = entropy->ac_stats[tbl] +
+        st = jcarith_ac_stats(entropy, tbl) +
              (k <= cinfo->arith_ac_K[tbl] ? 189 : 217);
         while (v2 >>= 1) {
           arith_encode(cinfo, st, 1);
@@ -542,7 +723,7 @@ encode_mcu_AC_first(j_compress_ptr cinfo, JBLOCKROW *MCU_data)
   }
   /* Encode EOB decision only if k <= cinfo->Se */
   if (k <= cinfo->Se) {
-    st = entropy->ac_stats[tbl] + 3 * (k - 1);
+    st = jcarith_ac_stats(entropy, tbl) + 3 * (k - 1);
     arith_encode(cinfo, st, 1);
   }
 
@@ -557,8 +738,9 @@ encode_mcu_AC_first(j_compress_ptr cinfo, JBLOCKROW *MCU_data)
 METHODDEF(boolean)
 encode_mcu_DC_refine(j_compress_ptr cinfo, JBLOCKROW *MCU_data)
 {
-  arith_entropy_ptr entropy = (arith_entropy_ptr)cinfo->entropy;
-  unsigned char *st;
+  jcarith_entropy_ptr entropy = jcarith_entropy(cinfo);
+  jcarith_mcu_ptr mcu_data = jcarith_mcu_view(MCU_data, cinfo->blocks_in_MCU);
+  jcarith_stats_ptr st;
   int Al, blkn;
 
   /* Emit restart marker if needed */
@@ -577,8 +759,9 @@ encode_mcu_DC_refine(j_compress_ptr cinfo, JBLOCKROW *MCU_data)
 
   /* Encode the MCU data blocks */
   for (blkn = 0; blkn < cinfo->blocks_in_MCU; blkn++) {
+    jcarith_block_ptr block = jcarith_block_view(mcu_data[blkn]);
     /* We simply emit the Al'th bit of the DC coefficient value. */
-    arith_encode(cinfo, st, (MCU_data[blkn][0][0] >> Al) & 1);
+    arith_encode(cinfo, st, (block[0] >> Al) & 1);
   }
 
   return TRUE;
@@ -592,9 +775,11 @@ encode_mcu_DC_refine(j_compress_ptr cinfo, JBLOCKROW *MCU_data)
 METHODDEF(boolean)
 encode_mcu_AC_refine(j_compress_ptr cinfo, JBLOCKROW *MCU_data)
 {
-  arith_entropy_ptr entropy = (arith_entropy_ptr)cinfo->entropy;
-  JBLOCKROW block;
-  unsigned char *st;
+  jcarith_entropy_ptr entropy = jcarith_entropy(cinfo);
+  jcarith_mcu_ptr mcu_data = jcarith_mcu_view(MCU_data, cinfo->blocks_in_MCU);
+  jcarith_block_ptr block;
+  jcarith_int_ptr natural_order = jcarith_natural_view();
+  jcarith_stats_ptr st;
   int tbl, k, ke, kex;
   int v;
 
@@ -610,8 +795,8 @@ encode_mcu_AC_refine(j_compress_ptr cinfo, JBLOCKROW *MCU_data)
   }
 
   /* Encode the MCU data block */
-  block = MCU_data[0];
-  tbl = cinfo->cur_comp_info[0]->ac_tbl_no;
+  block = jcarith_block_view(mcu_data[0]);
+  tbl = jcarith_component(cinfo->cur_comp_info[0])->ac_tbl_no;
 
   /* Section G.1.3.3: Encoding of AC coefficients */
 
@@ -621,7 +806,7 @@ encode_mcu_AC_refine(j_compress_ptr cinfo, JBLOCKROW *MCU_data)
      * is an integer division with rounding towards 0.  To do this portably
      * in C, we shift after obtaining the absolute value.
      */
-    if ((v = (*block)[jpeg_natural_order[ke]]) >= 0) {
+    if ((v = block[natural_order[ke]]) >= 0) {
       if (v >>= cinfo->Al) break;
     } else {
       v = -v;
@@ -630,7 +815,7 @@ encode_mcu_AC_refine(j_compress_ptr cinfo, JBLOCKROW *MCU_data)
 
   /* Establish EOBx (previous stage end-of-block) index */
   for (kex = ke; kex > 0; kex--)
-    if ((v = (*block)[jpeg_natural_order[kex]]) >= 0) {
+    if ((v = block[natural_order[kex]]) >= 0) {
       if (v >>= cinfo->Ah) break;
     } else {
       v = -v;
@@ -639,11 +824,11 @@ encode_mcu_AC_refine(j_compress_ptr cinfo, JBLOCKROW *MCU_data)
 
   /* Figure G.10: Encode_AC_Coefficients_SA */
   for (k = cinfo->Ss; k <= ke; k++) {
-    st = entropy->ac_stats[tbl] + 3 * (k - 1);
+    st = jcarith_ac_stats(entropy, tbl) + 3 * (k - 1);
     if (k > kex)
       arith_encode(cinfo, st, 0);       /* EOB decision */
     for (;;) {
-      if ((v = (*block)[jpeg_natural_order[k]]) >= 0) {
+      if ((v = block[natural_order[k]]) >= 0) {
         if (v >>= cinfo->Al) {
           if (v >> 1)                   /* previously nonzero coef */
             arith_encode(cinfo, st + 2, (v & 1));
@@ -670,7 +855,7 @@ encode_mcu_AC_refine(j_compress_ptr cinfo, JBLOCKROW *MCU_data)
   }
   /* Encode EOB decision only if k <= cinfo->Se */
   if (k <= cinfo->Se) {
-    st = entropy->ac_stats[tbl] + 3 * (k - 1);
+    st = jcarith_ac_stats(entropy, tbl) + 3 * (k - 1);
     arith_encode(cinfo, st, 1);
   }
 
@@ -685,10 +870,12 @@ encode_mcu_AC_refine(j_compress_ptr cinfo, JBLOCKROW *MCU_data)
 METHODDEF(boolean)
 encode_mcu(j_compress_ptr cinfo, JBLOCKROW *MCU_data)
 {
-  arith_entropy_ptr entropy = (arith_entropy_ptr)cinfo->entropy;
+  jcarith_entropy_ptr entropy = jcarith_entropy(cinfo);
+  jcarith_mcu_ptr mcu_data = jcarith_mcu_view(MCU_data, cinfo->blocks_in_MCU);
+  jcarith_int_ptr natural_order = jcarith_natural_view();
   jpeg_component_info *compptr;
-  JBLOCKROW block;
-  unsigned char *st;
+  jcarith_block_ptr block;
+  jcarith_stats_ptr st;
   int blkn, ci, tbl, k, ke;
   int v, v2, m;
 
@@ -705,23 +892,23 @@ encode_mcu(j_compress_ptr cinfo, JBLOCKROW *MCU_data)
 
   /* Encode the MCU data blocks */
   for (blkn = 0; blkn < cinfo->blocks_in_MCU; blkn++) {
-    block = MCU_data[blkn];
+    block = jcarith_block_view(mcu_data[blkn]);
     ci = cinfo->MCU_membership[blkn];
-    compptr = cinfo->cur_comp_info[ci];
+    compptr = jcarith_component(cinfo->cur_comp_info[ci]);
 
     /* Sections F.1.4.1 & F.1.4.4.1: Encoding of DC coefficients */
 
     tbl = compptr->dc_tbl_no;
 
     /* Table F.4: Point to statistics bin S0 for DC coefficient coding */
-    st = entropy->dc_stats[tbl] + entropy->dc_context[ci];
+    st = jcarith_dc_stats(entropy, tbl) + entropy->dc_context[ci];
 
     /* Figure F.4: Encode_DC_DIFF */
-    if ((v = (*block)[0] - entropy->last_dc_val[ci]) == 0) {
+    if ((v = block[0] - entropy->last_dc_val[ci]) == 0) {
       arith_encode(cinfo, st, 0);
       entropy->dc_context[ci] = 0;      /* zero diff category */
     } else {
-      entropy->last_dc_val[ci] = (*block)[0];
+      entropy->last_dc_val[ci] = block[0];
       arith_encode(cinfo, st, 1);
       /* Figure F.6: Encoding nonzero value v */
       /* Figure F.7: Encoding the sign of v */
@@ -741,7 +928,7 @@ encode_mcu(j_compress_ptr cinfo, JBLOCKROW *MCU_data)
         arith_encode(cinfo, st, 1);
         m = 1;
         v2 = v;
-        st = entropy->dc_stats[tbl] + 20; /* Table F.4: X1 = 20 */
+        st = jcarith_dc_stats(entropy, tbl) + 20; /* Table F.4: X1 = 20 */
         while (v2 >>= 1) {
           arith_encode(cinfo, st, 1);
           m <<= 1;
@@ -766,13 +953,13 @@ encode_mcu(j_compress_ptr cinfo, JBLOCKROW *MCU_data)
 
     /* Establish EOB (end-of-block) index */
     for (ke = DCTSIZE2 - 1; ke > 0; ke--)
-      if ((*block)[jpeg_natural_order[ke]]) break;
+      if (block[natural_order[ke]]) break;
 
     /* Figure F.5: Encode_AC_Coefficients */
     for (k = 1; k <= ke; k++) {
-      st = entropy->ac_stats[tbl] + 3 * (k - 1);
+      st = jcarith_ac_stats(entropy, tbl) + 3 * (k - 1);
       arith_encode(cinfo, st, 0);       /* EOB decision */
-      while ((v = (*block)[jpeg_natural_order[k]]) == 0) {
+      while ((v = block[natural_order[k]]) == 0) {
         arith_encode(cinfo, st + 1, 0);  st += 3;  k++;
       }
       arith_encode(cinfo, st + 1, 1);
@@ -794,7 +981,7 @@ encode_mcu(j_compress_ptr cinfo, JBLOCKROW *MCU_data)
         if (v2 >>= 1) {
           arith_encode(cinfo, st, 1);
           m <<= 1;
-          st = entropy->ac_stats[tbl] +
+          st = jcarith_ac_stats(entropy, tbl) +
                (k <= cinfo->arith_ac_K[tbl] ? 189 : 217);
           while (v2 >>= 1) {
             arith_encode(cinfo, st, 1);
@@ -811,7 +998,7 @@ encode_mcu(j_compress_ptr cinfo, JBLOCKROW *MCU_data)
     }
     /* Encode EOB decision only if k <= DCTSIZE2 - 1 */
     if (k <= DCTSIZE2 - 1) {
-      st = entropy->ac_stats[tbl] + 3 * (k - 1);
+      st = jcarith_ac_stats(entropy, tbl) + 3 * (k - 1);
       arith_encode(cinfo, st, 1);
     }
   }
@@ -827,7 +1014,7 @@ encode_mcu(j_compress_ptr cinfo, JBLOCKROW *MCU_data)
 METHODDEF(void)
 start_pass(j_compress_ptr cinfo, boolean gather_statistics)
 {
-  arith_entropy_ptr entropy = (arith_entropy_ptr)cinfo->entropy;
+  jcarith_entropy_ptr entropy = jcarith_entropy(cinfo);
   int ci, tbl;
   jpeg_component_info *compptr;
 
@@ -858,16 +1045,17 @@ start_pass(j_compress_ptr cinfo, boolean gather_statistics)
 
   /* Allocate & initialize requested statistics areas */
   for (ci = 0; ci < cinfo->comps_in_scan; ci++) {
-    compptr = cinfo->cur_comp_info[ci];
+    compptr = jcarith_component(cinfo->cur_comp_info[ci]);
     /* DC needs no table for refinement scan */
     if (cinfo->progressive_mode == 0 || (cinfo->Ss == 0 && cinfo->Ah == 0)) {
       tbl = compptr->dc_tbl_no;
       if (tbl < 0 || tbl >= NUM_ARITH_TBLS)
         ERREXIT1(cinfo, JERR_NO_ARITH_TABLE, tbl);
       if (entropy->dc_stats[tbl] == NULL)
-        entropy->dc_stats[tbl] = (unsigned char *)(*cinfo->mem->alloc_small)
-          ((j_common_ptr)cinfo, JPOOL_IMAGE, DC_STAT_BINS);
-      memset(entropy->dc_stats[tbl], 0, DC_STAT_BINS);
+        entropy->dc_stats[tbl] = jcarith_stats_from_void
+          ((*jcarith_memory(cinfo)->alloc_small)(jcarith_common(cinfo),
+                                                 JPOOL_IMAGE, DC_STAT_BINS));
+      memset(jcarith_dc_stats(entropy, tbl), 0, DC_STAT_BINS);
       /* Initialize DC predictions to 0 */
       entropy->last_dc_val[ci] = 0;
       entropy->dc_context[ci] = 0;
@@ -878,9 +1066,10 @@ start_pass(j_compress_ptr cinfo, boolean gather_statistics)
       if (tbl < 0 || tbl >= NUM_ARITH_TBLS)
         ERREXIT1(cinfo, JERR_NO_ARITH_TABLE, tbl);
       if (entropy->ac_stats[tbl] == NULL)
-        entropy->ac_stats[tbl] = (unsigned char *)(*cinfo->mem->alloc_small)
-          ((j_common_ptr)cinfo, JPOOL_IMAGE, AC_STAT_BINS);
-      memset(entropy->ac_stats[tbl], 0, AC_STAT_BINS);
+        entropy->ac_stats[tbl] = jcarith_stats_from_void
+          ((*jcarith_memory(cinfo)->alloc_small)(jcarith_common(cinfo),
+                                                 JPOOL_IMAGE, AC_STAT_BINS));
+      memset(jcarith_ac_stats(entropy, tbl), 0, AC_STAT_BINS);
 #ifdef CALCULATE_SPECTRAL_CONDITIONING
       if (cinfo->progressive_mode)
         /* Section G.1.3.2: Set appropriate arithmetic conditioning value Kx */
@@ -911,21 +1100,18 @@ start_pass(j_compress_ptr cinfo, boolean gather_statistics)
 GLOBAL(void)
 jinit_arith_encoder(j_compress_ptr cinfo)
 {
-  arith_entropy_ptr entropy;
-  int i;
+  jcarith_entropy_ptr entropy;
 
-  entropy = (arith_entropy_ptr)
-    (*cinfo->mem->alloc_small) ((j_common_ptr)cinfo, JPOOL_IMAGE,
-                                sizeof(arith_entropy_encoder));
-  cinfo->entropy = (struct jpeg_entropy_encoder *)entropy;
+  entropy = jcarith_entropy_from_void
+    ((*jcarith_memory(cinfo)->alloc_small)(jcarith_common(cinfo), JPOOL_IMAGE,
+                                          sizeof(arith_entropy_encoder)));
+  cinfo->entropy = jcarith_entropy_pub(entropy);
   entropy->pub.start_pass = start_pass;
   entropy->pub.finish_pass = finish_pass;
 
   /* Mark tables unallocated */
-  for (i = 0; i < NUM_ARITH_TBLS; i++) {
-    entropy->dc_stats[i] = NULL;
-    entropy->ac_stats[i] = NULL;
-  }
+  memset(entropy->dc_stats, 0, sizeof(entropy->dc_stats));
+  memset(entropy->ac_stats, 0, sizeof(entropy->ac_stats));
 
   /* Initialize index for fixed probability estimation */
   entropy->fixed_bin[0] = 113;

@@ -62,10 +62,19 @@ ALIGN(16) static const uint8_t jsimd_huff_encode_one_block_consts[] = {
 __attribute__((no_sanitize("alignment")))
 #endif
 #endif
-HIDDEN JOCTET *
-jsimd_huff_encode_one_block_neon(void *state, JOCTET *buffer, JCOEFPTR block,
-                                 int last_dc_val, void *dctbl, void *actbl)
+HIDDEN J_SIMD_UNSAFE JOCTET *
+jsimd_huff_encode_one_block_neon(void *state, JOCTET *buffer_arg,
+                                 JCOEFPTR block_arg, int last_dc_val,
+                                 void *dctbl_arg, void *actbl_arg)
 {
+  /* The state, Huffman tables, coefficient block, and output cursor are
+   * supplied by the core; the output buffer has free_in_buffer bytes. */
+  jsimd_octet buffer = buffer_arg;
+  jsimd_coef block = block_arg;
+  c_derived_tbl * J_UNSAFE_INDEXABLE dctbl =
+    (c_derived_tbl *)dctbl_arg;
+  c_derived_tbl * J_UNSAFE_INDEXABLE actbl =
+    (c_derived_tbl *)actbl_arg;
   uint16_t block_diff[DCTSIZE2];
 
   /* Load lookup table indices for rows of zig-zag ordering. */
@@ -207,7 +216,7 @@ jsimd_huff_encode_one_block_neon(void *state, JOCTET *buffer, JCOEFPTR block,
   uint64_t bitmap = vget_lane_u64(vreinterpret_u64_u8(bitmap_all), 0);
 
   /* Set up state and bit buffer for output bitstream. */
-  working_state *state_ptr = (working_state *)state;
+  working_state * J_UNSAFE_INDEXABLE state_ptr = (working_state *)state;
   int free_bits = state_ptr->cur.free_bits;
   size_t put_buffer = state_ptr->cur.put_buffer;
 
@@ -402,5 +411,5 @@ jsimd_huff_encode_one_block_neon(void *state, JOCTET *buffer, JCOEFPTR block,
   state_ptr->cur.put_buffer = put_buffer;
   state_ptr->cur.free_bits = free_bits;
 
-  return buffer;
+  return J_FORGE_SINGLE(JOCTET *, buffer);
 }

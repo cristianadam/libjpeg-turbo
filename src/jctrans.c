@@ -19,6 +19,58 @@
 #include "jpeglib.h"
 #include "jpegapicomp.h"
 
+#ifdef __SAFE_C__
+typedef JBLOCK * __bidi_indexable J_BLOCK_VIEW;
+#else
+typedef JBLOCK *J_BLOCK_VIEW;
+#endif
+
+/* Public/common and private coefficient records are related by their ABI
+ * prefix.  Keep the intentional casts in small, documented helpers. */
+J_UNSAFE static INLINE j_common_ptr
+jctrans_common(j_compress_ptr cinfo)
+{
+  return (j_common_ptr)cinfo;
+}
+
+/* Forge a fresh allocation as bytes before casting it to coefficient blocks. */
+J_UNSAFE static INLINE J_BLOCK_VIEW
+jctrans_blocks_from_void(void *p, size_t count)
+{
+#ifdef __SAFE_C__
+  void * __bidi_indexable view;
+#else
+  void *view;
+#endif
+  (void)count;
+  view = J_FORGE_BYTES(void *, p, count * sizeof(JBLOCK));
+  return (J_BLOCK_VIEW)view;
+}
+
+/* compress_output() ignores input_buf, so this cast does not dereference the
+ * 12-bit sample array. */
+J_UNSAFE static INLINE JSAMPIMAGE
+jctrans_samples_12(J12SAMPIMAGE p)
+{
+  return (JSAMPIMAGE)p;
+}
+
+#undef ERREXIT
+#define ERREXIT(cinfo, code) \
+  ((cinfo)->err->msg_code = (code), \
+   (*(cinfo)->err->error_exit) (jctrans_common(cinfo)))
+#undef ERREXIT1
+#define ERREXIT1(cinfo, code, p1) \
+  ((cinfo)->err->msg_code = (code), \
+   (cinfo)->err->msg_parm.i[0] = (p1), \
+   (*(cinfo)->err->error_exit) (jctrans_common(cinfo)))
+#undef ERREXIT2
+#define ERREXIT2(cinfo, code, p1, p2) \
+  ((cinfo)->err->msg_code = (code), \
+   (cinfo)->err->msg_parm.i[0] = (p1), \
+   (cinfo)->err->msg_parm.i[1] = (p2), \
+   (*(cinfo)->err->error_exit) (jctrans_common(cinfo)))
+
 
 /* Forward declarations */
 LOCAL(void) transencode_master_selection(j_compress_ptr cinfo,
@@ -50,7 +102,9 @@ jpeg_write_coefficients(j_compress_ptr cinfo, jvirt_barray_ptr *coef_arrays)
   /* Mark all tables to be written */
   jpeg_suppress_tables(cinfo, FALSE);
   /* (Re)initialize error mgr and destination modules */
-  (*cinfo->err->reset_error_mgr) ((j_common_ptr)cinfo);
+  if (cinfo->dest == NULL)
+    J_SAFE_ABORT();
+  (*cinfo->err->reset_error_mgr) (jctrans_common(cinfo));
   (*cinfo->dest->init_destination) (cinfo);
   /* Perform master selection of active modules */
   transencode_master_selection(cinfo, coef_arrays);
@@ -72,7 +126,15 @@ jpeg_copy_critical_parameters(j_decompress_ptr srcinfo, j_compress_ptr dstinfo)
 {
   JQUANT_TBL **qtblptr;
   jpeg_component_info *incomp, *outcomp;
-  JQUANT_TBL *c_quant, *slot_quant;
+#ifdef __SAFE_C__
+  jpeg_component_info * __bidi_indexable ins;
+  jpeg_component_info * __bidi_indexable outs;
+#else
+  jpeg_component_info *ins;
+  jpeg_component_info *outs;
+#endif
+  JQUANT_TBL *J_NULLABLE c_quant, *J_NULLABLE slot_quant;
+  JQUANT_TBL *J_NULLABLE src_quant, *J_NULLABLE dst_quant;
   int tblno, ci, coefi;
 
   if (srcinfo->master->lossless)
@@ -99,13 +161,17 @@ jpeg_copy_critical_parameters(j_decompress_ptr srcinfo, j_compress_ptr dstinfo)
   dstinfo->CCIR601_sampling = srcinfo->CCIR601_sampling;
   /* Copy the source's quantization tables. */
   for (tblno = 0; tblno < NUM_QUANT_TBLS; tblno++) {
-    if (srcinfo->quant_tbl_ptrs[tblno] != NULL) {
+    src_quant = srcinfo->quant_tbl_ptrs[tblno];
+    if (src_quant != NULL) {
       qtblptr = &dstinfo->quant_tbl_ptrs[tblno];
       if (*qtblptr == NULL)
-        *qtblptr = jpeg_alloc_quant_table((j_common_ptr)dstinfo);
-      memcpy((*qtblptr)->quantval, srcinfo->quant_tbl_ptrs[tblno]->quantval,
-             sizeof((*qtblptr)->quantval));
-      (*qtblptr)->sent_table = FALSE;
+        *qtblptr = jpeg_alloc_quant_table(jctrans_common(dstinfo));
+      dst_quant = *qtblptr;
+      if (dst_quant == NULL)
+        J_SAFE_ABORT();
+      memcpy(dst_quant->quantval, src_quant->quantval,
+             sizeof(dst_quant->quantval));
+      dst_quant->sent_table = FALSE;
     }
   }
   /* Copy the source's per-component info.
@@ -115,8 +181,18 @@ jpeg_copy_critical_parameters(j_decompress_ptr srcinfo, j_compress_ptr dstinfo)
   if (dstinfo->num_components < 1 || dstinfo->num_components > MAX_COMPONENTS)
     ERREXIT2(dstinfo, JERR_COMPONENT_COUNT, dstinfo->num_components,
              MAX_COMPONENTS);
-  for (ci = 0, incomp = srcinfo->comp_info, outcomp = dstinfo->comp_info;
-       ci < dstinfo->num_components; ci++, incomp++, outcomp++) {
+  if (srcinfo->comp_info == NULL || dstinfo->comp_info == NULL)
+    J_SAFE_ABORT();
+  /* Both component arrays contain dstinfo->num_components entries. */
+  J_UNSAFE_BEGIN
+  ins = J_FORGE_BIDI(jpeg_component_info *, srcinfo->comp_info,
+                     (size_t)dstinfo->num_components);
+  outs = J_FORGE_BIDI(jpeg_component_info *, dstinfo->comp_info,
+                      (size_t)dstinfo->num_components);
+  J_UNSAFE_END;
+  for (ci = 0; ci < dstinfo->num_components; ci++) {
+    incomp = &ins[ci];
+    outcomp = &outs[ci];
     outcomp->component_id = incomp->component_id;
     outcomp->h_samp_factor = incomp->h_samp_factor;
     outcomp->v_samp_factor = incomp->v_samp_factor;
@@ -126,10 +202,15 @@ jpeg_copy_critical_parameters(j_decompress_ptr srcinfo, j_compress_ptr dstinfo)
      * IJG encoder currently cannot duplicate this.
      */
     tblno = outcomp->quant_tbl_no;
-    if (tblno < 0 || tblno >= NUM_QUANT_TBLS ||
-        srcinfo->quant_tbl_ptrs[tblno] == NULL)
+    if (tblno < 0 || tblno >= NUM_QUANT_TBLS) {
       ERREXIT1(dstinfo, JERR_NO_QUANT_TABLE, tblno);
+      J_SAFE_ABORT();
+    }
     slot_quant = srcinfo->quant_tbl_ptrs[tblno];
+    if (slot_quant == NULL) {
+      ERREXIT1(dstinfo, JERR_NO_QUANT_TABLE, tblno);
+      J_SAFE_ABORT();
+    }
     c_quant = incomp->quant_table;
     if (c_quant != NULL) {
       for (coefi = 0; coefi < DCTSIZE2; coefi++) {
@@ -201,7 +282,9 @@ transencode_master_selection(j_compress_ptr cinfo,
   jinit_marker_writer(cinfo);
 
   /* We can now tell the memory manager to allocate virtual arrays. */
-  (*cinfo->mem->realize_virt_arrays) ((j_common_ptr)cinfo);
+  if (cinfo->mem == NULL)
+    J_SAFE_ABORT();
+  (*cinfo->mem->realize_virt_arrays) (jctrans_common(cinfo));
 
   /* Write the datastream header (SOI, JFIF) immediately.
    * Frame and scan headers are postponed till later.
@@ -238,12 +321,26 @@ typedef struct {
 
 typedef my_coef_controller *my_coef_ptr;
 
+J_UNSAFE static INLINE my_coef_ptr
+jctrans_coef(struct jpeg_c_coef_controller *p)
+{
+  return (my_coef_ptr)p;
+}
+
+J_UNSAFE static INLINE my_coef_ptr
+jctrans_coef_from_void(void *p)
+{
+  /* alloc_small returned one private coefficient controller. */
+  return (my_coef_ptr)p;
+}
+
 
 LOCAL(void)
 start_iMCU_row(j_compress_ptr cinfo)
 /* Reset within-iMCU-row counters for a new row */
 {
-  my_coef_ptr coef = (my_coef_ptr)cinfo->coef;
+  my_coef_ptr coef = jctrans_coef(cinfo->coef);
+  jpeg_component_info *J_NULLABLE comp = cinfo->cur_comp_info[0];
 
   /* In an interleaved scan, an MCU row is the same as an iMCU row.
    * In a noninterleaved scan, an iMCU row has v_samp_factor MCU rows.
@@ -252,10 +349,12 @@ start_iMCU_row(j_compress_ptr cinfo)
   if (cinfo->comps_in_scan > 1) {
     coef->MCU_rows_per_iMCU_row = 1;
   } else {
+    if (comp == NULL)
+      J_SAFE_ABORT();
     if (coef->iMCU_row_num < (cinfo->total_iMCU_rows - 1))
-      coef->MCU_rows_per_iMCU_row = cinfo->cur_comp_info[0]->v_samp_factor;
+      coef->MCU_rows_per_iMCU_row = comp->v_samp_factor;
     else
-      coef->MCU_rows_per_iMCU_row = cinfo->cur_comp_info[0]->last_row_height;
+      coef->MCU_rows_per_iMCU_row = comp->last_row_height;
   }
 
   coef->mcu_ctr = 0;
@@ -270,7 +369,7 @@ start_iMCU_row(j_compress_ptr cinfo)
 METHODDEF(void)
 start_pass_coef(j_compress_ptr cinfo, J_BUF_MODE pass_mode)
 {
-  my_coef_ptr coef = (my_coef_ptr)cinfo->coef;
+  my_coef_ptr coef = jctrans_coef(cinfo->coef);
 
   if (pass_mode != JBUF_CRANK_DEST)
     ERREXIT(cinfo, JERR_BAD_BUFFER_MODE);
@@ -293,24 +392,48 @@ start_pass_coef(j_compress_ptr cinfo, J_BUF_MODE pass_mode)
 METHODDEF(boolean)
 compress_output(j_compress_ptr cinfo, JSAMPIMAGE input_buf)
 {
-  my_coef_ptr coef = (my_coef_ptr)cinfo->coef;
+  my_coef_ptr coef = jctrans_coef(cinfo->coef);
   JDIMENSION MCU_col_num;       /* index of current MCU within row */
   JDIMENSION last_MCU_col = cinfo->MCUs_per_row - 1;
   JDIMENSION last_iMCU_row = cinfo->total_iMCU_rows - 1;
   int blkn, ci, xindex, yindex, yoffset, blockcnt;
   JDIMENSION start_col;
+#ifdef __SAFE_C__
+  JBLOCKROW * __bidi_indexable buffer[MAX_COMPS_IN_SCAN];
+  jvirt_barray_ptr * __bidi_indexable whole;
+  JBLOCK * __bidi_indexable row_view;
+#else
   JBLOCKARRAY buffer[MAX_COMPS_IN_SCAN];
+  jvirt_barray_ptr *whole;
+  JBLOCK *row_view;
+#endif
+  JBLOCKARRAY accessed;
   JBLOCKROW MCU_buffer[C_MAX_BLOCKS_IN_MCU];
-  JBLOCKROW buffer_ptr;
   jpeg_component_info *compptr;
+
+  (void)input_buf;
+  if (cinfo->mem == NULL || coef->whole_image == NULL)
+    J_SAFE_ABORT();
+  /* whole_image has one virtual array per image component. */
+  J_UNSAFE_BEGIN
+  whole = J_FORGE_BIDI(jvirt_barray_ptr *, coef->whole_image,
+                       (size_t)cinfo->num_components);
+  J_UNSAFE_END;
 
   /* Align the virtual buffers for the components used in this scan. */
   for (ci = 0; ci < cinfo->comps_in_scan; ci++) {
     compptr = cinfo->cur_comp_info[ci];
-    buffer[ci] = (*cinfo->mem->access_virt_barray)
-      ((j_common_ptr)cinfo, coef->whole_image[compptr->component_index],
+    if (compptr == NULL)
+      J_SAFE_ABORT();
+    accessed = (*cinfo->mem->access_virt_barray)
+      (jctrans_common(cinfo), whole[compptr->component_index],
        coef->iMCU_row_num * compptr->v_samp_factor,
        (JDIMENSION)compptr->v_samp_factor, FALSE);
+    /* The access call returns v_samp_factor rows. */
+    J_UNSAFE_BEGIN
+    buffer[ci] = J_FORGE_BIDI(JBLOCKROW *, accessed,
+                              (size_t)compptr->v_samp_factor);
+    J_UNSAFE_END;
   }
 
   /* Loop to process one whole iMCU row */
@@ -322,6 +445,8 @@ compress_output(j_compress_ptr cinfo, JSAMPIMAGE input_buf)
       blkn = 0;                 /* index of current DCT block within MCU */
       for (ci = 0; ci < cinfo->comps_in_scan; ci++) {
         compptr = cinfo->cur_comp_info[ci];
+        if (compptr == NULL)
+          J_SAFE_ABORT();
         start_col = MCU_col_num * compptr->MCU_width;
         blockcnt = (MCU_col_num < last_MCU_col) ? compptr->MCU_width :
                                                   compptr->last_col_width;
@@ -329,9 +454,13 @@ compress_output(j_compress_ptr cinfo, JSAMPIMAGE input_buf)
           if (coef->iMCU_row_num < last_iMCU_row ||
               yindex + yoffset < compptr->last_row_height) {
             /* Fill in pointers to real blocks in this row */
-            buffer_ptr = buffer[ci][yindex + yoffset] + start_col;
+            /* Each row contains width_in_blocks coefficient blocks. */
+            J_UNSAFE_BEGIN
+            row_view = J_FORGE_BIDI(JBLOCK *, buffer[ci][yindex + yoffset],
+                                    (size_t)compptr->width_in_blocks);
+            J_UNSAFE_END;
             for (xindex = 0; xindex < blockcnt; xindex++)
-              MCU_buffer[blkn++] = buffer_ptr++;
+              MCU_buffer[blkn++] = &row_view[start_col + xindex];
           } else {
             /* At bottom of image, need a whole row of dummy blocks */
             xindex = 0;
@@ -370,7 +499,7 @@ compress_output(j_compress_ptr cinfo, JSAMPIMAGE input_buf)
 METHODDEF(boolean)
 compress_output_12(j_compress_ptr cinfo, J12SAMPIMAGE input_buf)
 {
-  return compress_output(cinfo, (JSAMPIMAGE)input_buf);
+  return compress_output(cinfo, jctrans_samples_12(input_buf));
 }
 
 
@@ -387,13 +516,16 @@ transencode_coef_controller(j_compress_ptr cinfo,
                             jvirt_barray_ptr *coef_arrays)
 {
   my_coef_ptr coef;
-  JBLOCKROW buffer;
+  void *J_SINGLE buffer_mem;
+  J_BLOCK_VIEW blocks;
   int i;
 
-  coef = (my_coef_ptr)
-    (*cinfo->mem->alloc_small) ((j_common_ptr)cinfo, JPOOL_IMAGE,
-                                sizeof(my_coef_controller));
-  cinfo->coef = (struct jpeg_c_coef_controller *)coef;
+  if (cinfo->mem == NULL)
+    J_SAFE_ABORT();
+  coef = jctrans_coef_from_void
+    ((*cinfo->mem->alloc_small) (jctrans_common(cinfo), JPOOL_IMAGE,
+                                 sizeof(my_coef_controller)));
+  cinfo->coef = &coef->pub;
   coef->pub.start_pass = start_pass_coef;
   coef->pub.compress_data = compress_output;
   coef->pub.compress_data_12 = compress_output_12;
@@ -402,11 +534,12 @@ transencode_coef_controller(j_compress_ptr cinfo,
   coef->whole_image = coef_arrays;
 
   /* Allocate and pre-zero space for dummy DCT blocks. */
-  buffer = (JBLOCKROW)
-    (*cinfo->mem->alloc_large) ((j_common_ptr)cinfo, JPOOL_IMAGE,
-                                C_MAX_BLOCKS_IN_MCU * sizeof(JBLOCK));
-  jzero_far((void *)buffer, C_MAX_BLOCKS_IN_MCU * sizeof(JBLOCK));
+  buffer_mem = (*cinfo->mem->alloc_large)
+    (jctrans_common(cinfo), JPOOL_IMAGE,
+     C_MAX_BLOCKS_IN_MCU * sizeof(JBLOCK));
+  blocks = jctrans_blocks_from_void(buffer_mem, C_MAX_BLOCKS_IN_MCU);
+  jzero_far(blocks, C_MAX_BLOCKS_IN_MCU * sizeof(JBLOCK));
   for (i = 0; i < C_MAX_BLOCKS_IN_MCU; i++) {
-    coef->dummy_buffer[i] = buffer + i;
+    coef->dummy_buffer[i] = &blocks[i];
   }
 }

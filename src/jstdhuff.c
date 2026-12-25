@@ -12,10 +12,34 @@
  * not already set.
  */
 
+/* This file is included by the codec translation units, but keeping the
+ * includes here also makes it possible to check this file on its own. */
+#ifndef JPEG_INTERNALS
+#define JPEG_INTERNALS
+#endif
+#include "jinclude.h"
+#include "jpeglib.h"
+
+/* The public common record is the ABI prefix of both codec-specific records.
+ * Keep the intentional type punning in small helpers rather than at call
+ * sites. */
+J_UNSAFE static INLINE j_decompress_ptr
+jstdhuff_decompress(j_common_ptr cinfo)
+{
+  return (j_decompress_ptr)cinfo;
+}
+
+J_UNSAFE static INLINE j_compress_ptr
+jstdhuff_compress(j_common_ptr cinfo)
+{
+  return (j_compress_ptr)cinfo;
+}
+
 /*
  * Huffman table setup routines
  */
 
+#ifndef __SAFE_C__
 LOCAL(void)
 add_huff_table(j_common_ptr cinfo, JHUFF_TBL **htblptr, const UINT8 *bits,
                const UINT8 *val)
@@ -28,8 +52,47 @@ add_huff_table(j_common_ptr cinfo, JHUFF_TBL **htblptr, const UINT8 *bits,
   else if (cinfo->is_decompressor)
     return;
 
-  /* Copy the number-of-symbols-of-each-code-length counts */
   memcpy((*htblptr)->bits, bits, sizeof((*htblptr)->bits));
+  nsymbols = 0;
+  for (len = 1; len <= 16; len++)
+    nsymbols += bits[len];
+  if (nsymbols < 1 || nsymbols > 256)
+    ERREXIT(cinfo, JERR_BAD_HUFF_TABLE);
+  memcpy((*htblptr)->huffval, val, nsymbols * sizeof(UINT8));
+  memset(&((*htblptr)->huffval[nsymbols]), 0,
+         (256 - nsymbols) * sizeof(UINT8));
+  (*htblptr)->sent_table = FALSE;
+}
+#else
+LOCAL(void)
+add_huff_table(j_common_ptr cinfo, JHUFF_TBL **htblptr, const UINT8 *bits,
+               const UINT8 *val)
+/* Define a Huffman table */
+{
+  JHUFF_TBL *J_NULLABLE htbl;
+#ifdef __SAFE_C__
+  const UINT8 * __bidi_indexable bits_view;
+  const UINT8 * __bidi_indexable val_view;
+#else
+  const UINT8 *bits_view;
+  const UINT8 *val_view;
+#endif
+  int nsymbols, len;
+
+  if (*htblptr == NULL)
+    *htblptr = jpeg_alloc_huff_table(cinfo);
+  else if (cinfo->is_decompressor)
+    return;
+  htbl = *htblptr;
+  if (htbl == NULL)
+    J_SAFE_ABORT();
+
+  /* Copy the number-of-symbols-of-each-code-length counts */
+  /* Every caller supplies the 17-byte code-length array. */
+  J_UNSAFE_BEGIN
+  bits_view = J_FORGE_BIDI(const UINT8 *, bits, 17);
+  J_UNSAFE_END;
+  memcpy(htbl->bits, bits_view, sizeof(htbl->bits));
 
   /* Validate the counts.  We do this here mainly so we can copy the right
    * number of symbols from the val[] array, without risking marching off
@@ -37,17 +100,22 @@ add_huff_table(j_common_ptr cinfo, JHUFF_TBL **htblptr, const UINT8 *bits,
    */
   nsymbols = 0;
   for (len = 1; len <= 16; len++)
-    nsymbols += bits[len];
+    nsymbols += bits_view[len];
   if (nsymbols < 1 || nsymbols > 256)
     ERREXIT(cinfo, JERR_BAD_HUFF_TABLE);
 
-  memcpy((*htblptr)->huffval, val, nsymbols * sizeof(UINT8));
-  memset(&((*htblptr)->huffval[nsymbols]), 0,
+  /* The validated counts describe exactly this many input symbols. */
+  J_UNSAFE_BEGIN
+  val_view = J_FORGE_BIDI(const UINT8 *, val, (size_t)nsymbols);
+  J_UNSAFE_END;
+  memcpy(htbl->huffval, val_view, nsymbols * sizeof(UINT8));
+  memset(&(htbl->huffval[nsymbols]), 0,
          (256 - nsymbols) * sizeof(UINT8));
 
   /* Initialize sent_table FALSE so table will be written to JPEG file. */
-  (*htblptr)->sent_table = FALSE;
+  htbl->sent_table = FALSE;
 }
+#endif
 
 
 LOCAL(void)
@@ -126,11 +194,11 @@ std_huff_tables(j_common_ptr cinfo)
   };
 
   if (cinfo->is_decompressor) {
-    dc_huff_tbl_ptrs = ((j_decompress_ptr)cinfo)->dc_huff_tbl_ptrs;
-    ac_huff_tbl_ptrs = ((j_decompress_ptr)cinfo)->ac_huff_tbl_ptrs;
+    dc_huff_tbl_ptrs = jstdhuff_decompress(cinfo)->dc_huff_tbl_ptrs;
+    ac_huff_tbl_ptrs = jstdhuff_decompress(cinfo)->ac_huff_tbl_ptrs;
   } else {
-    dc_huff_tbl_ptrs = ((j_compress_ptr)cinfo)->dc_huff_tbl_ptrs;
-    ac_huff_tbl_ptrs = ((j_compress_ptr)cinfo)->ac_huff_tbl_ptrs;
+    dc_huff_tbl_ptrs = jstdhuff_compress(cinfo)->dc_huff_tbl_ptrs;
+    ac_huff_tbl_ptrs = jstdhuff_compress(cinfo)->ac_huff_tbl_ptrs;
   }
 
   add_huff_table(cinfo, &dc_huff_tbl_ptrs[0], bits_dc_luminance,

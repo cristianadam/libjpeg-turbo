@@ -35,6 +35,84 @@ typedef struct {
 typedef my_input_controller *my_inputctl_ptr;
 
 
+/* The common record is the ABI prefix of jpeg_decompress_struct. */
+J_UNSAFE static INLINE j_common_ptr
+jdinput_common(j_decompress_ptr cinfo)
+{
+  return (j_common_ptr)cinfo;
+}
+
+J_UNSAFE static INLINE my_inputctl_ptr
+jdinput_private_from_pub(struct jpeg_input_controller *p)
+{
+  /* inputctl points to the public prefix of my_input_controller. */
+  return (my_inputctl_ptr)p;
+}
+
+J_UNSAFE static INLINE struct jpeg_input_controller *
+jdinput_pub_from_private(my_inputctl_ptr p)
+{
+  return (struct jpeg_input_controller *)p;
+}
+
+J_UNSAFE static INLINE my_inputctl_ptr
+jdinput_private_from_void(void *p)
+{
+  /* alloc_small returned one my_input_controller object. */
+  return (my_inputctl_ptr)p;
+}
+
+J_UNSAFE static INLINE JQUANT_TBL *
+jdinput_quant_from_void(void *p)
+{
+  /* alloc_small returned one JQUANT_TBL object. */
+  return (JQUANT_TBL *)p;
+}
+
+static INLINE jpeg_component_info *
+jdinput_cur_component(j_decompress_ptr cinfo, int ci)
+{
+  jpeg_component_info *compptr = cinfo->cur_comp_info[ci];
+  if (compptr == NULL)
+    J_SAFE_ABORT();
+  return compptr;
+}
+
+/* Copy one complete quantization table between allocator-owned objects. */
+static INLINE void
+jdinput_copy_quant(JQUANT_TBL *dst, const JQUANT_TBL *src)
+{
+#ifdef __SAFE_C__
+  void * __bidi_indexable dst_view;
+  const void * __bidi_indexable src_view;
+#else
+  void *dst_view;
+  const void *src_view;
+#endif
+  J_UNSAFE_BEGIN
+  dst_view = J_FORGE_BYTES(void *, dst, sizeof(JQUANT_TBL));
+  src_view = J_FORGE_BYTES(const void *, src, sizeof(JQUANT_TBL));
+  memcpy(dst_view, src_view, sizeof(JQUANT_TBL));
+  J_UNSAFE_END;
+}
+
+#undef ERREXIT
+#define ERREXIT(cinfo, code) \
+  ((cinfo)->err->msg_code = (code), \
+   (*(cinfo)->err->error_exit) (jdinput_common(cinfo)))
+#undef ERREXIT1
+#define ERREXIT1(cinfo, code, p1) \
+  ((cinfo)->err->msg_code = (code), \
+   (cinfo)->err->msg_parm.i[0] = (p1), \
+   (*(cinfo)->err->error_exit) (jdinput_common(cinfo)))
+#undef ERREXIT2
+#define ERREXIT2(cinfo, code, p1, p2) \
+  ((cinfo)->err->msg_code = (code), \
+   (cinfo)->err->msg_parm.i[0] = (p1), \
+   (cinfo)->err->msg_parm.i[1] = (p2), \
+   (*(cinfo)->err->error_exit) (jdinput_common(cinfo)))
+
+
 /* Forward declarations */
 METHODDEF(int) consume_markers(j_decompress_ptr cinfo);
 
@@ -48,7 +126,14 @@ initial_setup(j_decompress_ptr cinfo)
 /* Called once, when first SOS marker is reached */
 {
   int ci;
+  jpeg_component_info *J_NULLABLE comp_info_single = cinfo->comp_info;
+#ifdef __SAFE_C__
+  jpeg_component_info * __bidi_indexable comp_info;
+  jpeg_component_info * __bidi_indexable compptr;
+#else
+  jpeg_component_info *comp_info;
   jpeg_component_info *compptr;
+#endif
   int data_unit = cinfo->master->lossless ? 1 : DCTSIZE;
 
   /* Make sure image isn't bigger than I can handle */
@@ -74,12 +159,19 @@ initial_setup(j_decompress_ptr cinfo)
   if (cinfo->num_components > MAX_COMPONENTS)
     ERREXIT2(cinfo, JERR_COMPONENT_COUNT, cinfo->num_components,
              MAX_COMPONENTS);
+  if (comp_info_single == NULL || cinfo->num_components <= 0)
+    J_SAFE_ABORT();
+  /* SOF allocated exactly num_components component descriptors. */
+  J_UNSAFE_BEGIN
+  comp_info = J_FORGE_BIDI(jpeg_component_info *, comp_info_single,
+                           cinfo->num_components);
+  J_UNSAFE_END;
 
   /* Compute maximum sampling factors; check factor validity */
   cinfo->max_h_samp_factor = 1;
   cinfo->max_v_samp_factor = 1;
-  for (ci = 0, compptr = cinfo->comp_info; ci < cinfo->num_components;
-       ci++, compptr++) {
+  for (ci = 0; ci < cinfo->num_components; ci++) {
+    compptr = comp_info + ci;
     if (compptr->h_samp_factor <= 0 ||
         compptr->h_samp_factor > MAX_SAMP_FACTOR ||
         compptr->v_samp_factor <= 0 ||
@@ -108,8 +200,8 @@ initial_setup(j_decompress_ptr cinfo)
 #endif
 
   /* Compute dimensions of components */
-  for (ci = 0, compptr = cinfo->comp_info; ci < cinfo->num_components;
-       ci++, compptr++) {
+  for (ci = 0; ci < cinfo->num_components; ci++) {
+    compptr = comp_info + ci;
 #if JPEG_LIB_VERSION >= 70
     compptr->DCT_h_scaled_size = compptr->DCT_v_scaled_size = data_unit;
 #else
@@ -169,7 +261,7 @@ per_scan_setup(j_decompress_ptr cinfo)
   if (cinfo->comps_in_scan == 1) {
 
     /* Noninterleaved (single-component) scan */
-    compptr = cinfo->cur_comp_info[0];
+    compptr = jdinput_cur_component(cinfo, 0);
 
     /* Overall image size in MCUs */
     cinfo->MCUs_per_row = compptr->width_in_blocks;
@@ -210,7 +302,7 @@ per_scan_setup(j_decompress_ptr cinfo)
     cinfo->blocks_in_MCU = 0;
 
     for (ci = 0; ci < cinfo->comps_in_scan; ci++) {
-      compptr = cinfo->cur_comp_info[ci];
+      compptr = jdinput_cur_component(cinfo, ci);
       /* Sampling factors give # of data units of component in each MCU */
       compptr->MCU_width = compptr->h_samp_factor;
       compptr->MCU_height = compptr->v_samp_factor;
@@ -264,9 +356,11 @@ latch_quant_tables(j_decompress_ptr cinfo)
   int ci, qtblno;
   jpeg_component_info *compptr;
   JQUANT_TBL *qtbl;
+  JQUANT_TBL *qtbl_src;
+  void *J_SINGLE qtbl_mem;
 
   for (ci = 0; ci < cinfo->comps_in_scan; ci++) {
-    compptr = cinfo->cur_comp_info[ci];
+    compptr = jdinput_cur_component(cinfo, ci);
     /* No work if we already saved Q-table for this component */
     if (compptr->quant_table != NULL)
       continue;
@@ -275,11 +369,14 @@ latch_quant_tables(j_decompress_ptr cinfo)
     if (qtblno < 0 || qtblno >= NUM_QUANT_TBLS ||
         cinfo->quant_tbl_ptrs[qtblno] == NULL)
       ERREXIT1(cinfo, JERR_NO_QUANT_TABLE, qtblno);
+    qtbl_src = cinfo->quant_tbl_ptrs[qtblno];
+    if (qtbl_src == NULL || cinfo->mem == NULL)
+      J_SAFE_ABORT();
     /* OK, save away the quantization table */
-    qtbl = (JQUANT_TBL *)
-      (*cinfo->mem->alloc_small) ((j_common_ptr)cinfo, JPOOL_IMAGE,
-                                  sizeof(JQUANT_TBL));
-    memcpy(qtbl, cinfo->quant_tbl_ptrs[qtblno], sizeof(JQUANT_TBL));
+    qtbl_mem = (*cinfo->mem->alloc_small)
+      (jdinput_common(cinfo), JPOOL_IMAGE, sizeof(JQUANT_TBL));
+    qtbl = jdinput_quant_from_void(qtbl_mem);
+    jdinput_copy_quant(qtbl, qtbl_src);
     compptr->quant_table = qtbl;
   }
 }
@@ -330,7 +427,7 @@ finish_input_pass(j_decompress_ptr cinfo)
 METHODDEF(int)
 consume_markers(j_decompress_ptr cinfo)
 {
-  my_inputctl_ptr inputctl = (my_inputctl_ptr)cinfo->inputctl;
+  my_inputctl_ptr inputctl = jdinput_private_from_pub(cinfo->inputctl);
   int val;
 
   if (inputctl->pub.eoi_reached) /* After hitting EOI, read no further */
@@ -381,14 +478,14 @@ consume_markers(j_decompress_ptr cinfo)
 METHODDEF(void)
 reset_input_controller(j_decompress_ptr cinfo)
 {
-  my_inputctl_ptr inputctl = (my_inputctl_ptr)cinfo->inputctl;
+  my_inputctl_ptr inputctl = jdinput_private_from_pub(cinfo->inputctl);
 
   inputctl->pub.consume_input = consume_markers;
   inputctl->pub.has_multiple_scans = FALSE; /* "unknown" would be better */
   inputctl->pub.eoi_reached = FALSE;
   inputctl->inheaders = TRUE;
   /* Reset other modules */
-  (*cinfo->err->reset_error_mgr) ((j_common_ptr)cinfo);
+  (*cinfo->err->reset_error_mgr) (jdinput_common(cinfo));
   (*cinfo->marker->reset_marker_reader) (cinfo);
   /* Reset progression state -- would be cleaner if entropy decoder did this */
   cinfo->coef_bits = NULL;
@@ -404,12 +501,15 @@ GLOBAL(void)
 jinit_input_controller(j_decompress_ptr cinfo)
 {
   my_inputctl_ptr inputctl;
+  void *J_SINGLE inputctl_mem;
 
   /* Create subobject in permanent pool */
-  inputctl = (my_inputctl_ptr)
-    (*cinfo->mem->alloc_small) ((j_common_ptr)cinfo, JPOOL_PERMANENT,
-                                sizeof(my_input_controller));
-  cinfo->inputctl = (struct jpeg_input_controller *)inputctl;
+  if (cinfo->mem == NULL)
+    J_SAFE_ABORT();
+  inputctl_mem = (*cinfo->mem->alloc_small)
+    (jdinput_common(cinfo), JPOOL_PERMANENT, sizeof(my_input_controller));
+  inputctl = jdinput_private_from_void(inputctl_mem);
+  cinfo->inputctl = jdinput_pub_from_private(inputctl);
   /* Initialize method pointers */
   inputctl->pub.consume_input = consume_markers;
   inputctl->pub.reset_input_controller = reset_input_controller;

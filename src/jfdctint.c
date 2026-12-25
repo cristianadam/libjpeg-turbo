@@ -145,7 +145,11 @@ _jpeg_fdct_islow(DCTELEM *data)
   JLONG tmp0, tmp1, tmp2, tmp3, tmp4, tmp5, tmp6, tmp7;
   JLONG tmp10, tmp11, tmp12, tmp13;
   JLONG z1, z2, z3, z4, z5;
+#ifdef __SAFE_C__
+  DCTELEM * __bidi_indexable dataptr;
+#else
   DCTELEM *dataptr;
+#endif
   int ctr;
   SHIFT_TEMPS
 
@@ -153,7 +157,11 @@ _jpeg_fdct_islow(DCTELEM *data)
   /* Note results are scaled up by sqrt(8) compared to a true DCT; */
   /* furthermore, we scale the results by 2**PASS1_BITS. */
 
-  dataptr = data;
+  /* The DCT API supplies one complete 8x8 block; forge its byte extent. */
+  J_UNSAFE_BEGIN
+  dataptr = J_FORGE_BYTES(DCTELEM *, data,
+                         DCTSIZE * DCTSIZE * sizeof(DCTELEM));
+  J_UNSAFE_END;
   for (ctr = DCTSIZE - 1; ctr >= 0; ctr--) {
     tmp0 = dataptr[0] + dataptr[7];
     tmp7 = dataptr[0] - dataptr[7];
@@ -218,7 +226,10 @@ _jpeg_fdct_islow(DCTELEM *data)
    * by an overall factor of 8.
    */
 
-  dataptr = data;
+  J_UNSAFE_BEGIN
+  dataptr = J_FORGE_BYTES(DCTELEM *, data,
+                         DCTSIZE * DCTSIZE * sizeof(DCTELEM));
+  J_UNSAFE_END;
   for (ctr = DCTSIZE - 1; ctr >= 0; ctr--) {
     tmp0 = dataptr[DCTSIZE * 0] + dataptr[DCTSIZE * 7];
     tmp7 = dataptr[DCTSIZE * 0] - dataptr[DCTSIZE * 7];

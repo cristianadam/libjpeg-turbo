@@ -62,12 +62,19 @@ jpeg_fdct_float(FAST_FLOAT *data)
   FAST_FLOAT tmp0, tmp1, tmp2, tmp3, tmp4, tmp5, tmp6, tmp7;
   FAST_FLOAT tmp10, tmp11, tmp12, tmp13;
   FAST_FLOAT z1, z2, z3, z4, z5, z11, z13;
+#ifdef __SAFE_C__
+  FAST_FLOAT * __bidi_indexable dataptr;
+#else
   FAST_FLOAT *dataptr;
+#endif
   int ctr;
 
   /* Pass 1: process rows. */
 
-  dataptr = data;
+  /* The public DCT contract supplies a complete 8x8 sample block. */
+  J_UNSAFE_BEGIN
+  dataptr = J_FORGE_BIDI(FAST_FLOAT *, data, DCTSIZE * DCTSIZE);
+  J_UNSAFE_END;
   for (ctr = DCTSIZE - 1; ctr >= 0; ctr--) {
     tmp0 = dataptr[0] + dataptr[7];
     tmp7 = dataptr[0] - dataptr[7];
@@ -117,7 +124,9 @@ jpeg_fdct_float(FAST_FLOAT *data)
 
   /* Pass 2: process columns. */
 
-  dataptr = data;
+  J_UNSAFE_BEGIN
+  dataptr = J_FORGE_BIDI(FAST_FLOAT *, data, DCTSIZE * DCTSIZE);
+  J_UNSAFE_END;
   for (ctr = DCTSIZE - 1; ctr >= 0; ctr--) {
     tmp0 = dataptr[DCTSIZE * 0] + dataptr[DCTSIZE * 7];
     tmp7 = dataptr[DCTSIZE * 0] - dataptr[DCTSIZE * 7];

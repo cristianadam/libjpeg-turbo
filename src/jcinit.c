@@ -25,6 +25,24 @@
 #include "jpeglib.h"
 #include "jpegapicomp.h"
 
+/* The public compression and common records share their initial fields by
+ * ABI contract.  Keep the resulting type-punning in one small cast helper. */
+J_UNSAFE static INLINE j_common_ptr
+jcinit_common(j_compress_ptr cinfo)
+{
+  return (j_common_ptr)cinfo;
+}
+
+#undef ERREXIT
+#define ERREXIT(cinfo, code) \
+  ((cinfo)->err->msg_code = (code), \
+   (*(cinfo)->err->error_exit) (jcinit_common(cinfo)))
+#undef ERREXIT1
+#define ERREXIT1(cinfo, code, p1) \
+  ((cinfo)->err->msg_code = (code), \
+   (cinfo)->err->msg_parm.i[0] = (p1), \
+   (*(cinfo)->err->error_exit) (jcinit_common(cinfo)))
+
 
 /*
  * Master selection of compression modules.
@@ -144,7 +162,11 @@ jinit_compress_master(j_compress_ptr cinfo)
   jinit_marker_writer(cinfo);
 
   /* We can now tell the memory manager to allocate virtual arrays. */
-  (*cinfo->mem->realize_virt_arrays) ((j_common_ptr)cinfo);
+  if (cinfo->mem == NULL) {
+    ERREXIT1(cinfo, JERR_BAD_STATE, cinfo->global_state);
+  } else {
+    (*cinfo->mem->realize_virt_arrays) (jcinit_common(cinfo));
+  }
 
   /* Write the datastream header (SOI) immediately.
    * Frame and scan headers are postponed till later.

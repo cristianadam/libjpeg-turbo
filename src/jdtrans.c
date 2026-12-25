@@ -19,6 +19,24 @@
 #include "jpegapicomp.h"
 
 
+/* The common record is the ABI prefix of jpeg_decompress_struct. */
+J_UNSAFE static INLINE j_common_ptr
+jdtrans_common(j_decompress_ptr cinfo)
+{
+  return (j_common_ptr)cinfo;
+}
+
+#undef ERREXIT
+#define ERREXIT(cinfo, code) \
+  ((cinfo)->err->msg_code = (code), \
+   (*(cinfo)->err->error_exit) (jdtrans_common(cinfo)))
+#undef ERREXIT1
+#define ERREXIT1(cinfo, code, p1) \
+  ((cinfo)->err->msg_code = (code), \
+   (cinfo)->err->msg_parm.i[0] = (p1), \
+   (*(cinfo)->err->error_exit) (jdtrans_common(cinfo)))
+
+
 /* Forward declarations */
 LOCAL(void) transdecode_master_selection(j_decompress_ptr cinfo);
 
@@ -62,11 +80,16 @@ jpeg_read_coefficients(j_decompress_ptr cinfo)
       int retcode;
       /* Call progress monitor hook if present */
       if (cinfo->progress != NULL)
-        (*cinfo->progress->progress_monitor) ((j_common_ptr)cinfo);
+        (*cinfo->progress->progress_monitor) (jdtrans_common(cinfo));
       /* Absorb some more input */
       retcode = (*cinfo->inputctl->consume_input) (cinfo);
-      if (retcode == JPEG_SUSPENDED)
+      if (retcode == JPEG_SUSPENDED) {
+        /* The public API explicitly returns NULL on suspension; its header
+         * declaration predates Safe C nullability annotations. */
+        J_UNSAFE_BEGIN
         return NULL;
+        J_UNSAFE_END;
+      }
       if (retcode == JPEG_REACHED_EOI)
         break;
       /* Advance progress counter if appropriate */
@@ -87,11 +110,17 @@ jpeg_read_coefficients(j_decompress_ptr cinfo)
    */
   if ((cinfo->global_state == DSTATE_STOPPING ||
        cinfo->global_state == DSTATE_BUFIMAGE) && cinfo->buffered_image) {
-    return cinfo->coef->coef_arrays;
+    jvirt_barray_ptr *coef_arrays = cinfo->coef->coef_arrays;
+    if (coef_arrays == NULL)
+      J_SAFE_ABORT();
+    return coef_arrays;
   }
   /* Oops, improper usage */
   ERREXIT1(cinfo, JERR_BAD_STATE, cinfo->global_state);
-  return NULL;                  /* keep compiler happy */
+  /* error_exit() does not return; preserve the original fallback. */
+  J_UNSAFE_BEGIN
+  return NULL;
+  J_UNSAFE_END;
 }
 
 
@@ -136,7 +165,9 @@ transdecode_master_selection(j_decompress_ptr cinfo)
     jinit_d_coef_controller(cinfo, TRUE);
 
   /* We can now tell the memory manager to allocate virtual arrays. */
-  (*cinfo->mem->realize_virt_arrays) ((j_common_ptr)cinfo);
+  if (cinfo->mem == NULL)
+    J_SAFE_ABORT();
+  (*cinfo->mem->realize_virt_arrays) (jdtrans_common(cinfo));
 
   /* Initialize input side of decompressor to consume first scan. */
   (*cinfo->inputctl->start_input_pass) (cinfo);

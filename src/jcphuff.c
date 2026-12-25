@@ -23,10 +23,53 @@
 #define JPEG_INTERNALS
 #include "jinclude.h"
 #include "jpeglib.h"
-#ifdef WITH_SIMD
+/* Local shared declarations keep the frequency-array bound visible without
+ * modifying jchuff.h.  Define the guard before the SIMD header includes it. */
+#define JCHUFF_H
+typedef unsigned short UJCOEF;
+typedef struct {
+  unsigned int ehufco[256];
+  char ehufsi[256];
+} c_derived_tbl;
+#ifdef __SAFE_C__
+typedef c_derived_tbl * __bidi_indexable phuff_derived_ptr;
+typedef long * __bidi_indexable phuff_long_ptr;
+#else
+typedef c_derived_tbl *phuff_derived_ptr;
+typedef long *phuff_long_ptr;
+#endif
+EXTERN(void) jpeg_make_c_derived_tbl(j_compress_ptr cinfo, boolean isDC,
+                                     int tblno, phuff_derived_ptr *pdtbl);
+EXTERN(void) jpeg_gen_optimal_table(j_compress_ptr cinfo, JHUFF_TBL *htbl,
+                                    long freq[J_COUNTED_BY(257)]);
+
+J_UNSAFE static INLINE j_common_ptr
+phuff_common(j_compress_ptr cinfo)
+{
+  return (j_common_ptr)cinfo;
+}
+
+static INLINE jpeg_component_info *
+phuff_component(jpeg_component_info *J_NULLABLE p)
+{
+  if (p == NULL)
+    J_SAFE_ABORT();
+  return p;
+}
+
+#undef ERREXIT
+#define ERREXIT(cinfo, code) \
+  ((cinfo)->err->msg_code = (code), \
+   (*(cinfo)->err->error_exit) (phuff_common(cinfo)))
+#undef ERREXIT1
+#define ERREXIT1(cinfo, code, p1) \
+  ((cinfo)->err->msg_code = (code), \
+   (cinfo)->err->msg_parm.i[0] = (p1), \
+   (*(cinfo)->err->error_exit) (phuff_common(cinfo)))
+
+#if J_SIMD_ENABLED
 #include "../simd/jsimd.h"
 #endif
-#include "jchuff.h"             /* Declarations shared with jc*huff.c */
 #include <limits.h>
 
 #ifdef HAVE_INTRIN_H
@@ -66,7 +109,11 @@ typedef struct {
   /* Bit-level coding status.
    * next_output_byte/free_in_buffer are local copies of cinfo->dest fields.
    */
+#ifdef __SAFE_C__
+  JOCTET * __bidi_indexable next_output_byte;
+#else
   JOCTET *next_output_byte;     /* => next byte to write in buffer */
+#endif
   size_t free_in_buffer;        /* # of byte spaces remaining in buffer */
   size_t put_buffer;            /* current bit-accumulation buffer */
   int put_bits;                 /* # of bits now in it */
@@ -79,7 +126,11 @@ typedef struct {
   int ac_tbl_no;                /* the table number of the single component */
   unsigned int EOBRUN;          /* run length of EOBs */
   unsigned int BE;              /* # of buffered correction bits before MCU */
-  char *bit_buffer;             /* buffer for correction bits (1 per char) */
+#ifdef __SAFE_C__
+  char * __bidi_indexable bit_buffer;
+#else
+  char *bit_buffer;
+#endif
   /* packing correction bits tightly would save some space but cost time... */
 
   unsigned int restarts_to_go;  /* MCUs left in this restart interval */
@@ -89,13 +140,132 @@ typedef struct {
    * Since any one scan codes only DC or only AC, we only need one set
    * of tables, not one for DC and one for AC.
    */
-  c_derived_tbl *derived_tbls[NUM_HUFF_TBLS];
+  phuff_derived_ptr J_NULLABLE derived_tbls[NUM_HUFF_TBLS];
 
   /* Statistics tables for optimization; again, one set is enough */
-  long *count_ptrs[NUM_HUFF_TBLS];
+  phuff_long_ptr count_ptrs[NUM_HUFF_TBLS];
 } phuff_entropy_encoder;
 
+#ifdef __SAFE_C__
+typedef phuff_entropy_encoder * __bidi_indexable phuff_entropy_ptr;
+typedef char * __bidi_indexable phuff_char_ptr;
+typedef UJCOEF * __bidi_indexable phuff_ujcoef_ptr;
+typedef const JCOEF * __bidi_indexable phuff_block_ptr;
+typedef const int * __bidi_indexable phuff_int_ptr;
+typedef size_t * __bidi_indexable phuff_size_ptr;
+typedef JBLOCKROW * __bidi_indexable phuff_mcu_ptr;
+typedef JOCTET * __bidi_indexable phuff_output_ptr;
+#else
 typedef phuff_entropy_encoder *phuff_entropy_ptr;
+typedef char *phuff_char_ptr;
+typedef UJCOEF *phuff_ujcoef_ptr;
+typedef const JCOEF *phuff_block_ptr;
+typedef const int *phuff_int_ptr;
+typedef size_t *phuff_size_ptr;
+typedef JBLOCKROW *phuff_mcu_ptr;
+typedef JOCTET *phuff_output_ptr;
+#endif
+
+J_UNSAFE static INLINE phuff_entropy_ptr
+phuff_entropy(j_compress_ptr cinfo)
+{
+#ifdef __SAFE_C__
+  void * __bidi_indexable view;
+  view = J_FORGE_BYTES(void *, cinfo->entropy, sizeof(phuff_entropy_encoder));
+  return (phuff_entropy_ptr)view;
+#else
+  return (phuff_entropy_ptr)cinfo->entropy;
+#endif
+}
+
+J_UNSAFE static INLINE phuff_entropy_ptr
+phuff_entropy_from_void(void *p)
+{
+#ifdef __SAFE_C__
+  void * __bidi_indexable view;
+  view = J_FORGE_BYTES(void *, p, sizeof(phuff_entropy_encoder));
+  return (phuff_entropy_ptr)view;
+#else
+  return (phuff_entropy_ptr)p;
+#endif
+}
+
+J_UNSAFE static INLINE struct jpeg_entropy_encoder *
+phuff_entropy_pub(phuff_entropy_ptr entropy)
+{
+  return (struct jpeg_entropy_encoder *)entropy;
+}
+
+J_UNSAFE static INLINE phuff_derived_ptr
+phuff_alloc_derived(j_compress_ptr cinfo)
+{
+  void *J_SINGLE p;
+  if (cinfo->mem == NULL)
+    J_SAFE_ABORT();
+  p = (*cinfo->mem->alloc_small)(phuff_common(cinfo), JPOOL_IMAGE,
+                                 sizeof(c_derived_tbl));
+#ifdef __SAFE_C__
+  void * __bidi_indexable view;
+  view = J_FORGE_BYTES(void *, p, sizeof(c_derived_tbl));
+  return (phuff_derived_ptr)view;
+#else
+  return (phuff_derived_ptr)p;
+#endif
+}
+
+J_UNSAFE static INLINE phuff_long_ptr
+phuff_alloc_longs(j_compress_ptr cinfo, size_t count)
+{
+  void *J_SINGLE p;
+  if (cinfo->mem == NULL)
+    J_SAFE_ABORT();
+  p = (*cinfo->mem->alloc_small)(phuff_common(cinfo), JPOOL_IMAGE,
+                                 count * sizeof(long));
+#ifdef __SAFE_C__
+  void * __bidi_indexable view;
+  view = J_FORGE_BYTES(void *, p, count * sizeof(long));
+  return (phuff_long_ptr)view;
+#else
+  return (phuff_long_ptr)p;
+#endif
+}
+
+J_UNSAFE static INLINE phuff_char_ptr
+phuff_alloc_chars(j_compress_ptr cinfo, size_t count)
+{
+  void *J_SINGLE p;
+  if (cinfo->mem == NULL)
+    J_SAFE_ABORT();
+  p = (*cinfo->mem->alloc_small)(phuff_common(cinfo), JPOOL_IMAGE, count);
+#ifdef __SAFE_C__
+  void * __bidi_indexable view;
+  view = J_FORGE_BYTES(void *, p, count);
+  return (phuff_char_ptr)view;
+#else
+  return (phuff_char_ptr)p;
+#endif
+}
+
+J_UNSAFE static INLINE phuff_output_ptr
+phuff_output_view(JOCTET *p, size_t count)
+{
+#ifdef __SAFE_C__
+  return J_FORGE_BYTES(JOCTET *, p, count);
+#else
+  (void)count;
+  return p;
+#endif
+}
+
+J_UNSAFE static INLINE JOCTET *
+phuff_output_single(phuff_output_ptr p)
+{
+#ifdef __SAFE_C__
+  return J_FORGE_SINGLE(JOCTET *, p);
+#else
+  return p;
+#endif
+}
 
 /* MAX_CORR_BITS is the number of bits the AC refinement correction-bit
  * buffer can hold.  Larger sizes may slightly improve compression, but
@@ -122,6 +292,35 @@ typedef phuff_entropy_encoder *phuff_entropy_ptr;
 #endif
 
 #define PAD(v, p)  ((v + (p) - 1) & (~((p) - 1)))
+
+/* SIMD preparation requires 16-byte-aligned scratch arrays.  Keep the
+ * integer alignment conversion in this helper and forge the exact scratch
+ * extent; the non-SIMD path only establishes the same bounded view. */
+J_UNSAFE static INLINE phuff_ujcoef_ptr
+phuff_values_view(UJCOEF *p, size_t count)
+{
+#ifdef __SAFE_C__
+#if J_SIMD_ENABLED
+  JUINTPTR aligned = PAD((JUINTPTR)p, 16);
+  return J_FORGE_BIDI(UJCOEF *, (UJCOEF *)aligned, count);
+#else
+  return J_FORGE_BIDI(UJCOEF *, p, count);
+#endif
+#else
+  (void)count;
+  return p;
+#endif
+}
+
+/* Return a plain API cursor into the global zigzag table.  The prepare
+ * routine immediately forges the Sl entries it will actually read. */
+J_UNSAFE static INLINE const int *
+phuff_natural_start(int offset)
+{
+  phuff_int_ptr view;
+  view = J_FORGE_BIDI(const int *, jpeg_natural_order, DCTSIZE2);
+  return J_FORGE_SINGLE(const int *, view + offset);
+}
 
 /* Forward declarations */
 METHODDEF(boolean) encode_mcu_DC_first(j_compress_ptr cinfo,
@@ -177,7 +376,7 @@ count_zeroes(size_t *x)
 METHODDEF(void)
 start_pass_phuff(j_compress_ptr cinfo, boolean gather_statistics)
 {
-  phuff_entropy_ptr entropy = (phuff_entropy_ptr)cinfo->entropy;
+  phuff_entropy_ptr entropy = phuff_entropy(cinfo);
   boolean is_DC_band;
   int ci, tbl;
   jpeg_component_info *compptr;
@@ -195,7 +394,7 @@ start_pass_phuff(j_compress_ptr cinfo, boolean gather_statistics)
       entropy->pub.encode_mcu = encode_mcu_DC_first;
     else
       entropy->pub.encode_mcu = encode_mcu_AC_first;
-#ifdef WITH_SIMD
+#if J_SIMD_ENABLED
     if (!jsimd_set_encode_mcu_AC_first_prepare(cinfo,
                                                &entropy->AC_first_prepare))
 #endif
@@ -205,16 +404,14 @@ start_pass_phuff(j_compress_ptr cinfo, boolean gather_statistics)
       entropy->pub.encode_mcu = encode_mcu_DC_refine;
     else {
       entropy->pub.encode_mcu = encode_mcu_AC_refine;
-#ifdef WITH_SIMD
+#if J_SIMD_ENABLED
       if (!jsimd_set_encode_mcu_AC_refine_prepare(cinfo,
                                                   &entropy->AC_refine_prepare))
 #endif
         entropy->AC_refine_prepare = encode_mcu_AC_refine_prepare;
       /* AC refinement needs a correction bit buffer */
       if (entropy->bit_buffer == NULL)
-        entropy->bit_buffer = (char *)
-          (*cinfo->mem->alloc_small) ((j_common_ptr)cinfo, JPOOL_IMAGE,
-                                      MAX_CORR_BITS);
+        entropy->bit_buffer = phuff_alloc_chars(cinfo, MAX_CORR_BITS);
     }
   }
   if (gather_statistics)
@@ -226,7 +423,7 @@ start_pass_phuff(j_compress_ptr cinfo, boolean gather_statistics)
    * for AC coefficients.
    */
   for (ci = 0; ci < cinfo->comps_in_scan; ci++) {
-    compptr = cinfo->cur_comp_info[ci];
+    compptr = phuff_component(cinfo->cur_comp_info[ci]);
     /* Initialize DC predictions to 0 */
     entropy->last_dc_val[ci] = 0;
     /* Get table index */
@@ -245,9 +442,7 @@ start_pass_phuff(j_compress_ptr cinfo, boolean gather_statistics)
       /* Allocate and zero the statistics tables */
       /* Note that jpeg_gen_optimal_table expects 257 entries in each table! */
       if (entropy->count_ptrs[tbl] == NULL)
-        entropy->count_ptrs[tbl] = (long *)
-          (*cinfo->mem->alloc_small) ((j_common_ptr)cinfo, JPOOL_IMAGE,
-                                      257 * sizeof(long));
+        entropy->count_ptrs[tbl] = phuff_alloc_longs(cinfo, 257);
       memset(entropy->count_ptrs[tbl], 0, 257 * sizeof(long));
     } else {
       /* Compute derived values for Huffman table */
@@ -290,10 +485,13 @@ dump_buffer(phuff_entropy_ptr entropy)
 {
   struct jpeg_destination_mgr *dest = entropy->cinfo->dest;
 
+  if (dest == NULL)
+    J_SAFE_ABORT();
   if (!(*dest->empty_output_buffer) (entropy->cinfo))
     ERREXIT(entropy->cinfo, JERR_CANT_SUSPEND);
   /* After a successful buffer dump, must reset buffer pointers */
-  entropy->next_output_byte = dest->next_output_byte;
+  entropy->next_output_byte = phuff_output_view(dest->next_output_byte,
+                                                 dest->free_in_buffer);
   entropy->free_in_buffer = dest->free_in_buffer;
 }
 
@@ -365,6 +563,10 @@ emit_symbol(phuff_entropy_ptr entropy, int tbl_no, int symbol)
     entropy->count_ptrs[tbl_no][symbol]++;
   else {
     c_derived_tbl *tbl = entropy->derived_tbls[tbl_no];
+    if (tbl == NULL) {
+      J_SAFE_ABORT();
+      return;
+    }
     emit_bits(entropy, tbl->ehufco[symbol], tbl->ehufsi[symbol]);
   }
 }
@@ -375,7 +577,7 @@ emit_symbol(phuff_entropy_ptr entropy, int tbl_no, int symbol)
  */
 
 LOCAL(void)
-emit_buffered_bits(phuff_entropy_ptr entropy, char *bufstart,
+emit_buffered_bits(phuff_entropy_ptr entropy, phuff_char_ptr bufstart,
                    unsigned int nbits)
 {
   if (entropy->gather_statistics)
@@ -455,7 +657,8 @@ emit_restart(phuff_entropy_ptr entropy, int restart_num)
 METHODDEF(boolean)
 encode_mcu_DC_first(j_compress_ptr cinfo, JBLOCKROW *MCU_data)
 {
-  phuff_entropy_ptr entropy = (phuff_entropy_ptr)cinfo->entropy;
+  phuff_entropy_ptr entropy = phuff_entropy(cinfo);
+  phuff_mcu_ptr mcu_data;
   register int temp, temp2, temp3;
   register int nbits;
   int blkn, ci;
@@ -465,7 +668,12 @@ encode_mcu_DC_first(j_compress_ptr cinfo, JBLOCKROW *MCU_data)
   ISHIFT_TEMPS
   int max_coef_bits = cinfo->data_precision + 2;
 
-  entropy->next_output_byte = cinfo->dest->next_output_byte;
+  if (cinfo->dest == NULL)
+    J_SAFE_ABORT();
+  J_UNSAFE_BEGIN
+  mcu_data = J_FORGE_BIDI(JBLOCKROW *, MCU_data, cinfo->blocks_in_MCU);
+  J_UNSAFE_END;
+  entropy->next_output_byte = phuff_output_view(cinfo->dest->next_output_byte, cinfo->dest->free_in_buffer);
   entropy->free_in_buffer = cinfo->dest->free_in_buffer;
 
   /* Emit restart marker if needed */
@@ -475,9 +683,9 @@ encode_mcu_DC_first(j_compress_ptr cinfo, JBLOCKROW *MCU_data)
 
   /* Encode the MCU data blocks */
   for (blkn = 0; blkn < cinfo->blocks_in_MCU; blkn++) {
-    block = MCU_data[blkn];
+    block = mcu_data[blkn];
     ci = cinfo->MCU_membership[blkn];
-    compptr = cinfo->cur_comp_info[ci];
+    compptr = phuff_component(cinfo->cur_comp_info[ci]);
 
     /* Compute the DC value after the required point transform by Al.
      * This is simply an arithmetic right shift.
@@ -518,7 +726,7 @@ encode_mcu_DC_first(j_compress_ptr cinfo, JBLOCKROW *MCU_data)
       emit_bits(entropy, (unsigned int)temp2, nbits);
   }
 
-  cinfo->dest->next_output_byte = entropy->next_output_byte;
+  cinfo->dest->next_output_byte = phuff_output_single(entropy->next_output_byte);
   cinfo->dest->free_in_buffer = entropy->free_in_buffer;
 
   /* Update restart-interval state too */
@@ -565,13 +773,24 @@ encode_mcu_DC_first(j_compress_ptr cinfo, JBLOCKROW *MCU_data)
 }
 
 METHODDEF(void)
-encode_mcu_AC_first_prepare(const JCOEF *block,
-                            const int *jpeg_natural_order_start, int Sl,
-                            int Al, UJCOEF *values, size_t *bits)
+encode_mcu_AC_first_prepare(const JCOEF *block_in,
+                            const int *natural_in, int Sl,
+                            int Al, UJCOEF *values_in, size_t *bits_in)
 {
+  phuff_block_ptr block;
+  phuff_int_ptr jpeg_natural_order_start;
+  phuff_ujcoef_ptr values;
+  phuff_size_ptr bits;
   register int k, temp, temp2;
   size_t zerobits = 0U;
   int Sl0 = Sl;
+
+  J_UNSAFE_BEGIN
+  block = J_FORGE_BIDI(const JCOEF *, block_in, DCTSIZE2);
+  jpeg_natural_order_start = J_FORGE_BIDI(const int *, natural_in, Sl);
+  values = J_FORGE_BIDI(UJCOEF *, values_in, 2 * DCTSIZE2);
+  bits = J_FORGE_BIDI(size_t *, bits_in, 8 / SIZEOF_SIZE_T);
+  J_UNSAFE_END;
 
 #if SIZEOF_SIZE_T == 4
   if (Sl0 > 32)
@@ -635,14 +854,15 @@ label \
 METHODDEF(boolean)
 encode_mcu_AC_first(j_compress_ptr cinfo, JBLOCKROW *MCU_data)
 {
-  phuff_entropy_ptr entropy = (phuff_entropy_ptr)cinfo->entropy;
+  phuff_entropy_ptr entropy = phuff_entropy(cinfo);
+  phuff_mcu_ptr mcu_data;
   register int temp, temp2;
   register int nbits, r;
   int Sl = cinfo->Se - cinfo->Ss + 1;
   int Al = cinfo->Al;
   UJCOEF values_unaligned[2 * DCTSIZE2 + 15];
-  UJCOEF *values;
-  const UJCOEF *cvalue;
+  phuff_ujcoef_ptr values;
+  phuff_ujcoef_ptr cvalue;
   size_t zerobits;
   size_t bits[8 / SIZEOF_SIZE_T];
   int max_coef_bits = cinfo->data_precision + 2;
@@ -652,7 +872,12 @@ encode_mcu_AC_first(j_compress_ptr cinfo, JBLOCKROW *MCU_data)
   memset(bits, 0, sizeof(bits));
 #endif
 
-  entropy->next_output_byte = cinfo->dest->next_output_byte;
+  if (cinfo->dest == NULL)
+    J_SAFE_ABORT();
+  J_UNSAFE_BEGIN
+  mcu_data = J_FORGE_BIDI(JBLOCKROW *, MCU_data, cinfo->blocks_in_MCU);
+  J_UNSAFE_END;
+  entropy->next_output_byte = phuff_output_view(cinfo->dest->next_output_byte, cinfo->dest->free_in_buffer);
   entropy->free_in_buffer = cinfo->dest->free_in_buffer;
 
   /* Emit restart marker if needed */
@@ -660,15 +885,11 @@ encode_mcu_AC_first(j_compress_ptr cinfo, JBLOCKROW *MCU_data)
     if (entropy->restarts_to_go == 0)
       emit_restart(entropy, entropy->next_restart_num);
 
-#ifdef WITH_SIMD
-  cvalue = values = (UJCOEF *)PAD((JUINTPTR)values_unaligned, 16);
-#else
-  /* Not using SIMD, so alignment is not needed */
-  cvalue = values = values_unaligned;
-#endif
+  values = phuff_values_view(values_unaligned, 2 * DCTSIZE2);
+  cvalue = values;
 
   /* Prepare data */
-  entropy->AC_first_prepare(MCU_data[0][0], jpeg_natural_order + cinfo->Ss,
+  entropy->AC_first_prepare(mcu_data[0][0], phuff_natural_start(cinfo->Ss),
                             Sl, Al, values, bits);
 
   zerobits = bits[0];
@@ -707,7 +928,7 @@ encode_mcu_AC_first(j_compress_ptr cinfo, JBLOCKROW *MCU_data)
       emit_eobrun(entropy);     /* force it out to avoid overflow */
   }
 
-  cinfo->dest->next_output_byte = entropy->next_output_byte;
+  cinfo->dest->next_output_byte = phuff_output_single(entropy->next_output_byte);
   cinfo->dest->free_in_buffer = entropy->free_in_buffer;
 
   /* Update restart-interval state too */
@@ -733,13 +954,19 @@ encode_mcu_AC_first(j_compress_ptr cinfo, JBLOCKROW *MCU_data)
 METHODDEF(boolean)
 encode_mcu_DC_refine(j_compress_ptr cinfo, JBLOCKROW *MCU_data)
 {
-  phuff_entropy_ptr entropy = (phuff_entropy_ptr)cinfo->entropy;
+  phuff_entropy_ptr entropy = phuff_entropy(cinfo);
+  phuff_mcu_ptr mcu_data;
   register int temp;
   int blkn;
   int Al = cinfo->Al;
   JBLOCKROW block;
 
-  entropy->next_output_byte = cinfo->dest->next_output_byte;
+  if (cinfo->dest == NULL)
+    J_SAFE_ABORT();
+  J_UNSAFE_BEGIN
+  mcu_data = J_FORGE_BIDI(JBLOCKROW *, MCU_data, cinfo->blocks_in_MCU);
+  J_UNSAFE_END;
+  entropy->next_output_byte = phuff_output_view(cinfo->dest->next_output_byte, cinfo->dest->free_in_buffer);
   entropy->free_in_buffer = cinfo->dest->free_in_buffer;
 
   /* Emit restart marker if needed */
@@ -749,14 +976,14 @@ encode_mcu_DC_refine(j_compress_ptr cinfo, JBLOCKROW *MCU_data)
 
   /* Encode the MCU data blocks */
   for (blkn = 0; blkn < cinfo->blocks_in_MCU; blkn++) {
-    block = MCU_data[blkn];
+    block = mcu_data[blkn];
 
     /* We simply emit the Al'th bit of the DC coefficient value. */
     temp = (*block)[0];
     emit_bits(entropy, (unsigned int)(temp >> Al), 1);
   }
 
-  cinfo->dest->next_output_byte = entropy->next_output_byte;
+  cinfo->dest->next_output_byte = phuff_output_single(entropy->next_output_byte);
   cinfo->dest->free_in_buffer = entropy->free_in_buffer;
 
   /* Update restart-interval state too */
@@ -802,14 +1029,25 @@ encode_mcu_DC_refine(j_compress_ptr cinfo, JBLOCKROW *MCU_data)
 }
 
 METHODDEF(int)
-encode_mcu_AC_refine_prepare(const JCOEF *block,
-                             const int *jpeg_natural_order_start, int Sl,
-                             int Al, UJCOEF *absvalues, size_t *bits)
+encode_mcu_AC_refine_prepare(const JCOEF *block_in,
+                             const int *natural_in, int Sl,
+                             int Al, UJCOEF *absvalues_in, size_t *bits_in)
 {
+  phuff_block_ptr block;
+  phuff_int_ptr jpeg_natural_order_start;
+  phuff_ujcoef_ptr absvalues;
+  phuff_size_ptr bits;
   register int k, temp, temp2;
   int EOB = 0;
   size_t zerobits = 0U, signbits = 0U;
   int Sl0 = Sl;
+
+  J_UNSAFE_BEGIN
+  block = J_FORGE_BIDI(const JCOEF *, block_in, DCTSIZE2);
+  jpeg_natural_order_start = J_FORGE_BIDI(const int *, natural_in, Sl);
+  absvalues = J_FORGE_BIDI(UJCOEF *, absvalues_in, DCTSIZE2);
+  bits = J_FORGE_BIDI(size_t *, bits_in, 16 / SIZEOF_SIZE_T);
+  J_UNSAFE_END;
 
 #if SIZEOF_SIZE_T == 4
   if (Sl0 > 32)
@@ -905,15 +1143,16 @@ label \
 METHODDEF(boolean)
 encode_mcu_AC_refine(j_compress_ptr cinfo, JBLOCKROW *MCU_data)
 {
-  phuff_entropy_ptr entropy = (phuff_entropy_ptr)cinfo->entropy;
+  phuff_entropy_ptr entropy = phuff_entropy(cinfo);
+  phuff_mcu_ptr mcu_data;
   register int temp, r, idx;
-  char *BR_buffer;
+  phuff_char_ptr BR_buffer;
   unsigned int BR;
   int Sl = cinfo->Se - cinfo->Ss + 1;
   int Al = cinfo->Al;
   UJCOEF absvalues_unaligned[DCTSIZE2 + 15];
-  UJCOEF *absvalues;
-  const UJCOEF *cabsvalue, *EOBPTR;
+  phuff_ujcoef_ptr absvalues;
+  phuff_ujcoef_ptr cabsvalue, EOBPTR;
   size_t zerobits, signbits;
   size_t bits[16 / SIZEOF_SIZE_T];
 
@@ -922,7 +1161,12 @@ encode_mcu_AC_refine(j_compress_ptr cinfo, JBLOCKROW *MCU_data)
   memset(bits, 0, sizeof(bits));
 #endif
 
-  entropy->next_output_byte = cinfo->dest->next_output_byte;
+  if (cinfo->dest == NULL)
+    J_SAFE_ABORT();
+  J_UNSAFE_BEGIN
+  mcu_data = J_FORGE_BIDI(JBLOCKROW *, MCU_data, cinfo->blocks_in_MCU);
+  J_UNSAFE_END;
+  entropy->next_output_byte = phuff_output_view(cinfo->dest->next_output_byte, cinfo->dest->free_in_buffer);
   entropy->free_in_buffer = cinfo->dest->free_in_buffer;
 
   /* Emit restart marker if needed */
@@ -930,16 +1174,12 @@ encode_mcu_AC_refine(j_compress_ptr cinfo, JBLOCKROW *MCU_data)
     if (entropy->restarts_to_go == 0)
       emit_restart(entropy, entropy->next_restart_num);
 
-#ifdef WITH_SIMD
-  cabsvalue = absvalues = (UJCOEF *)PAD((JUINTPTR)absvalues_unaligned, 16);
-#else
-  /* Not using SIMD, so alignment is not needed */
-  cabsvalue = absvalues = absvalues_unaligned;
-#endif
+  absvalues = phuff_values_view(absvalues_unaligned, DCTSIZE2);
+  cabsvalue = absvalues;
 
   /* Prepare data */
   EOBPTR = absvalues +
-    entropy->AC_refine_prepare(MCU_data[0][0], jpeg_natural_order + cinfo->Ss,
+    entropy->AC_refine_prepare(mcu_data[0][0], phuff_natural_start(cinfo->Ss),
                                Sl, Al, absvalues, bits);
 
   /* Encode the AC coefficients per section G.1.2.3, fig. G.7 */
@@ -987,7 +1227,7 @@ encode_mcu_AC_refine(j_compress_ptr cinfo, JBLOCKROW *MCU_data)
       emit_eobrun(entropy);
   }
 
-  cinfo->dest->next_output_byte = entropy->next_output_byte;
+  cinfo->dest->next_output_byte = phuff_output_single(entropy->next_output_byte);
   cinfo->dest->free_in_buffer = entropy->free_in_buffer;
 
   /* Update restart-interval state too */
@@ -1011,16 +1251,18 @@ encode_mcu_AC_refine(j_compress_ptr cinfo, JBLOCKROW *MCU_data)
 METHODDEF(void)
 finish_pass_phuff(j_compress_ptr cinfo)
 {
-  phuff_entropy_ptr entropy = (phuff_entropy_ptr)cinfo->entropy;
+  phuff_entropy_ptr entropy = phuff_entropy(cinfo);
 
-  entropy->next_output_byte = cinfo->dest->next_output_byte;
+  if (cinfo->dest == NULL)
+    J_SAFE_ABORT();
+  entropy->next_output_byte = phuff_output_view(cinfo->dest->next_output_byte, cinfo->dest->free_in_buffer);
   entropy->free_in_buffer = cinfo->dest->free_in_buffer;
 
   /* Flush out any buffered data */
   emit_eobrun(entropy);
   flush_bits(entropy);
 
-  cinfo->dest->next_output_byte = entropy->next_output_byte;
+  cinfo->dest->next_output_byte = phuff_output_single(entropy->next_output_byte);
   cinfo->dest->free_in_buffer = entropy->free_in_buffer;
 }
 
@@ -1032,7 +1274,7 @@ finish_pass_phuff(j_compress_ptr cinfo)
 METHODDEF(void)
 finish_pass_gather_phuff(j_compress_ptr cinfo)
 {
-  phuff_entropy_ptr entropy = (phuff_entropy_ptr)cinfo->entropy;
+  phuff_entropy_ptr entropy = phuff_entropy(cinfo);
   boolean is_DC_band;
   int ci, tbl;
   jpeg_component_info *compptr;
@@ -1050,7 +1292,7 @@ finish_pass_gather_phuff(j_compress_ptr cinfo)
   memset(did, 0, sizeof(did));
 
   for (ci = 0; ci < cinfo->comps_in_scan; ci++) {
-    compptr = cinfo->cur_comp_info[ci];
+    compptr = phuff_component(cinfo->cur_comp_info[ci]);
     if (is_DC_band) {
       if (cinfo->Ah != 0)       /* DC refinement needs no table */
         continue;
@@ -1064,7 +1306,7 @@ finish_pass_gather_phuff(j_compress_ptr cinfo)
       else
         htblptr = &cinfo->ac_huff_tbl_ptrs[tbl];
       if (*htblptr == NULL)
-        *htblptr = jpeg_alloc_huff_table((j_common_ptr)cinfo);
+        *htblptr = jpeg_alloc_huff_table(phuff_common(cinfo));
       jpeg_gen_optimal_table(cinfo, *htblptr, entropy->count_ptrs[tbl]);
       did[tbl] = TRUE;
     }
@@ -1080,20 +1322,19 @@ GLOBAL(void)
 jinit_phuff_encoder(j_compress_ptr cinfo)
 {
   phuff_entropy_ptr entropy;
-  int i;
 
-  entropy = (phuff_entropy_ptr)
-    (*cinfo->mem->alloc_small) ((j_common_ptr)cinfo, JPOOL_IMAGE,
-                                sizeof(phuff_entropy_encoder));
-  cinfo->entropy = (struct jpeg_entropy_encoder *)entropy;
+  if (cinfo->mem == NULL)
+    J_SAFE_ABORT();
+  entropy = phuff_entropy_from_void
+    ((*cinfo->mem->alloc_small)(phuff_common(cinfo), JPOOL_IMAGE,
+                                sizeof(phuff_entropy_encoder)));
+  cinfo->entropy = phuff_entropy_pub(entropy);
   entropy->pub.start_pass = start_pass_phuff;
 
   /* Mark tables unallocated */
-  for (i = 0; i < NUM_HUFF_TBLS; i++) {
-    entropy->derived_tbls[i] = NULL;
-    entropy->count_ptrs[i] = NULL;
-  }
-  entropy->bit_buffer = NULL;   /* needed only in AC refinement scan */
+  memset(entropy->derived_tbls, 0, sizeof(entropy->derived_tbls));
+  memset(entropy->count_ptrs, 0, sizeof(entropy->count_ptrs));
+  memset(&entropy->bit_buffer, 0, sizeof(entropy->bit_buffer));
 }
 
 #endif /* C_PROGRESSIVE_SUPPORTED */

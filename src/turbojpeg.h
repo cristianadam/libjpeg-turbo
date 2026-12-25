@@ -29,6 +29,7 @@
 #ifndef __TURBOJPEG_H__
 #define __TURBOJPEG_H__
 
+#include "jsafe-c.h"
 #include <stddef.h>
 
 #define TURBOJPEG_VERSION_NUMBER  3002000
@@ -1261,7 +1262,7 @@ typedef struct tjtransform {
    * Arbitrary data that can be accessed within the body of the callback
    * function
    */
-  void *data;
+  void *J_NULLABLE data;
   /**
    * A callback function that can be used to modify the DCT coefficients after
    * they are losslessly transformed but before they are transcoded to a new
@@ -1295,7 +1296,7 @@ typedef struct tjtransform {
    *
    * @return 0 if the callback was successful, or -1 if an error occurred.
    */
-  int (*customFilter) (short *coeffs, tjregion arrayRegion,
+  int (*J_NULLABLE customFilter) (short *coeffs, tjregion arrayRegion,
                        tjregion planeRegion, int componentID, int transformID,
                        struct tjtransform *transform);
 } tjtransform;

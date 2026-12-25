@@ -20,7 +20,7 @@
 #include "jinclude.h"
 #include "jpeglib.h"
 #include "jdct.h"               /* Private declarations for DCT subsystem */
-#ifdef WITH_SIMD
+#if J_SIMD_ENABLED
 #include "../simd/jsimddct.h"
 #endif
 #ifdef WITH_PROFILE
@@ -30,6 +30,110 @@
 
 #if defined(DCT_ISLOW_SUPPORTED) || defined(DCT_IFAST_SUPPORTED) || \
     defined(DCT_FLOAT_SUPPORTED)
+
+#ifdef __SAFE_C__
+typedef DCTELEM * __bidi_indexable jcdctmgr_dtbl_view;
+typedef _JSAMPROW * __bidi_indexable jcdctmgr_array_view;
+typedef _JSAMPLE * __bidi_indexable jcdctmgr_row_view;
+typedef JBLOCK * __bidi_indexable jcdctmgr_block_view;
+typedef JCOEF * __bidi_indexable jcdctmgr_coef_view;
+typedef jpeg_component_info * __bidi_indexable jcdctmgr_component_view;
+#ifdef DCT_FLOAT_SUPPORTED
+typedef FAST_FLOAT * __bidi_indexable jcdctmgr_fdtbl_view;
+#endif
+#else
+typedef DCTELEM *jcdctmgr_dtbl_view;
+typedef _JSAMPROW *jcdctmgr_array_view;
+typedef _JSAMPLE *jcdctmgr_row_view;
+typedef JBLOCK *jcdctmgr_block_view;
+typedef JCOEF *jcdctmgr_coef_view;
+typedef jpeg_component_info *jcdctmgr_component_view;
+#ifdef DCT_FLOAT_SUPPORTED
+typedef FAST_FLOAT *jcdctmgr_fdtbl_view;
+#endif
+#endif
+
+/* The common record is the ABI prefix of jpeg_compress_struct. */
+J_UNSAFE static INLINE j_common_ptr
+jcdctmgr_common(j_compress_ptr cinfo)
+{
+  return (j_common_ptr)cinfo;
+}
+
+/* Forge an allocated divisor/workspace array at its allocation boundary. */
+J_UNSAFE static INLINE jcdctmgr_dtbl_view
+jcdctmgr_dtbl_from_void(void *p, size_t count)
+{
+#ifdef __SAFE_C__
+  void * __bidi_indexable view;
+#else
+  void *view;
+#endif
+  view = J_FORGE_BYTES(void *, p, count * sizeof(DCTELEM));
+  return (jcdctmgr_dtbl_view)view;
+}
+
+J_UNSAFE static INLINE jcdctmgr_dtbl_view
+jcdctmgr_dtbl(DCTELEM *p, size_t count)
+{
+  return J_FORGE_BIDI(DCTELEM *, p, count);
+}
+
+#ifdef DCT_FLOAT_SUPPORTED
+J_UNSAFE static INLINE jcdctmgr_fdtbl_view
+jcdctmgr_fdtbl_from_void(void *p, size_t count)
+{
+#ifdef __SAFE_C__
+  void * __bidi_indexable view;
+#else
+  void *view;
+#endif
+  view = J_FORGE_BYTES(void *, p, count * sizeof(FAST_FLOAT));
+  return (jcdctmgr_fdtbl_view)view;
+}
+
+J_UNSAFE static INLINE jcdctmgr_fdtbl_view
+jcdctmgr_fdtbl(FAST_FLOAT *p, size_t count)
+{
+  return J_FORGE_BIDI(FAST_FLOAT *, p, count);
+}
+#endif
+
+/* Forge caller-provided sample rows and coefficient blocks at use sites. */
+J_UNSAFE static INLINE jcdctmgr_array_view
+jcdctmgr_rows(_JSAMPARRAY p, size_t count)
+{
+  return J_FORGE_BIDI(_JSAMPROW *, p, count);
+}
+
+J_UNSAFE static INLINE jcdctmgr_row_view
+jcdctmgr_row(_JSAMPROW p, size_t count)
+{
+  return J_FORGE_BIDI(_JSAMPLE *, p, count);
+}
+
+J_UNSAFE static INLINE jcdctmgr_block_view
+jcdctmgr_blocks(JBLOCKROW p, size_t count)
+{
+  return J_FORGE_BIDI(JBLOCK *, p, count);
+}
+
+J_UNSAFE static INLINE jcdctmgr_coef_view
+jcdctmgr_coefs(JCOEFPTR p, size_t count)
+{
+  return J_FORGE_BIDI(JCOEF *, p, count);
+}
+
+#undef ERREXIT
+#define ERREXIT(cinfo, code) \
+  ((cinfo)->err->msg_code = (code), \
+   (*(cinfo)->err->error_exit) (jcdctmgr_common(cinfo)))
+#undef ERREXIT1
+#define ERREXIT1(cinfo, code, p1) \
+  ((cinfo)->err->msg_code = (code), \
+   (cinfo)->err->msg_parm.i[0] = (p1), \
+   (*(cinfo)->err->error_exit) (jcdctmgr_common(cinfo)))
+
 
 /* Private subobject for this module */
 
@@ -47,22 +151,36 @@ typedef struct {
    * entries, because of scaling (especially for an unnormalized DCT).
    * Each table is given in normal array order.
    */
-  DCTELEM *divisors[NUM_QUANT_TBLS];
+  jcdctmgr_dtbl_view J_NULLABLE divisors[NUM_QUANT_TBLS];
 
   /* work area for FDCT subroutine */
-  DCTELEM *workspace;
+  jcdctmgr_dtbl_view workspace;
 
 #ifdef DCT_FLOAT_SUPPORTED
   /* Same as above for the floating-point case. */
   float_DCT_method_ptr float_dct;
   float_convsamp_method_ptr float_convsamp;
   float_quantize_method_ptr float_quantize;
-  FAST_FLOAT *float_divisors[NUM_QUANT_TBLS];
-  FAST_FLOAT *float_workspace;
+  jcdctmgr_fdtbl_view J_NULLABLE float_divisors[NUM_QUANT_TBLS];
+  jcdctmgr_fdtbl_view float_workspace;
 #endif
 } my_fdct_controller;
 
 typedef my_fdct_controller *my_fdct_ptr;
+
+/* Private and public FDCT controllers share an ABI prefix. */
+J_UNSAFE static INLINE my_fdct_ptr
+jcdctmgr_fdct(struct jpeg_forward_dct *p)
+{
+  return (my_fdct_ptr)p;
+}
+
+/* alloc_small returned one private FDCT controller. */
+J_UNSAFE static INLINE my_fdct_ptr
+jcdctmgr_fdct_from_void(void *p)
+{
+  return (my_fdct_ptr)p;
+}
 
 
 #if BITS_IN_JSAMPLE == 8
@@ -162,7 +280,7 @@ flss(UINT16 val)
  */
 
 LOCAL(int)
-compute_reciprocal(UINT16 divisor, DCTELEM *dtbl)
+compute_reciprocal(UINT16 divisor, jcdctmgr_dtbl_view dtbl)
 {
   UDCTELEM2 fq, fr;
   UDCTELEM c;
@@ -207,7 +325,7 @@ compute_reciprocal(UINT16 divisor, DCTELEM *dtbl)
 
   dtbl[DCTSIZE2 * 0] = (DCTELEM)fq;     /* reciprocal */
   dtbl[DCTSIZE2 * 1] = (DCTELEM)c;      /* correction + roundfactor */
-#ifdef WITH_SIMD
+#if J_SIMD_ENABLED
   dtbl[DCTSIZE2 * 2] = (DCTELEM)(1 << (sizeof(DCTELEM) * 8 * 2 - r)); /* scale */
 #else
   dtbl[DCTSIZE2 * 2] = 1;
@@ -233,20 +351,31 @@ compute_reciprocal(UINT16 divisor, DCTELEM *dtbl)
 METHODDEF(void)
 start_pass_fdctmgr(j_compress_ptr cinfo)
 {
-  my_fdct_ptr fdct = (my_fdct_ptr)cinfo->fdct;
+  my_fdct_ptr fdct = jcdctmgr_fdct(cinfo->fdct);
   int ci, qtblno, i;
   jpeg_component_info *compptr;
   JQUANT_TBL *qtbl;
-  DCTELEM *dtbl;
+  jcdctmgr_dtbl_view dtbl;
+  jcdctmgr_component_view components;
 
-  for (ci = 0, compptr = cinfo->comp_info; ci < cinfo->num_components;
-       ci++, compptr++) {
+  if (cinfo->mem == NULL || cinfo->comp_info == NULL)
+    J_SAFE_ABORT();
+  J_UNSAFE_BEGIN
+  components = J_FORGE_BIDI(jpeg_component_info *, cinfo->comp_info,
+                            (size_t)cinfo->num_components);
+  J_UNSAFE_END;
+  for (ci = 0; ci < cinfo->num_components; ci++) {
+    compptr = &components[ci];
     qtblno = compptr->quant_tbl_no;
     /* Make sure specified quantization table is present */
     if (qtblno < 0 || qtblno >= NUM_QUANT_TBLS ||
         cinfo->quant_tbl_ptrs[qtblno] == NULL)
       ERREXIT1(cinfo, JERR_NO_QUANT_TABLE, qtblno);
     qtbl = cinfo->quant_tbl_ptrs[qtblno];
+    if (qtbl == NULL) {
+      ERREXIT1(cinfo, JERR_NO_QUANT_TABLE, qtblno);
+      J_SAFE_ABORT();
+    }
     /* Compute divisors for this quant table */
     /* We may do this more than once for same table, but it's not a big deal */
     switch (cinfo->dct_method) {
@@ -256,19 +385,22 @@ start_pass_fdctmgr(j_compress_ptr cinfo)
        * coefficients multiplied by 8 (to counteract scaling).
        */
       if (fdct->divisors[qtblno] == NULL) {
-        fdct->divisors[qtblno] = (DCTELEM *)
-          (*cinfo->mem->alloc_small) ((j_common_ptr)cinfo, JPOOL_IMAGE,
-                                      (DCTSIZE2 * 4) * sizeof(DCTELEM));
+        fdct->divisors[qtblno] = jcdctmgr_dtbl_from_void
+          ((*cinfo->mem->alloc_small) (jcdctmgr_common(cinfo), JPOOL_IMAGE,
+                                       (DCTSIZE2 * 4) * sizeof(DCTELEM)),
+           DCTSIZE2 * 4);
       }
       dtbl = fdct->divisors[qtblno];
+      if (dtbl == NULL)
+        J_SAFE_ABORT();
       for (i = 0; i < DCTSIZE2; i++) {
 #if BITS_IN_JSAMPLE == 8
-#ifdef WITH_SIMD
-        if (!compute_reciprocal(qtbl->quantval[i] << 3, &dtbl[i]) &&
+#if J_SIMD_ENABLED
+        if (!compute_reciprocal(qtbl->quantval[i] << 3, dtbl + i) &&
             fdct->quantize != quantize)
           fdct->quantize = quantize;
 #else
-        compute_reciprocal(qtbl->quantval[i] << 3, &dtbl[i]);
+        compute_reciprocal(qtbl->quantval[i] << 3, dtbl + i);
 #endif
 #else
         dtbl[i] = ((DCTELEM)qtbl->quantval[i]) << 3;
@@ -300,25 +432,28 @@ start_pass_fdctmgr(j_compress_ptr cinfo)
         SHIFT_TEMPS
 
         if (fdct->divisors[qtblno] == NULL) {
-          fdct->divisors[qtblno] = (DCTELEM *)
-            (*cinfo->mem->alloc_small) ((j_common_ptr)cinfo, JPOOL_IMAGE,
-                                        (DCTSIZE2 * 4) * sizeof(DCTELEM));
+          fdct->divisors[qtblno] = jcdctmgr_dtbl_from_void
+            ((*cinfo->mem->alloc_small) (jcdctmgr_common(cinfo), JPOOL_IMAGE,
+                                         (DCTSIZE2 * 4) * sizeof(DCTELEM)),
+             DCTSIZE2 * 4);
         }
         dtbl = fdct->divisors[qtblno];
+        if (dtbl == NULL)
+          J_SAFE_ABORT();
         for (i = 0; i < DCTSIZE2; i++) {
 #if BITS_IN_JSAMPLE == 8
-#ifdef WITH_SIMD
+#if J_SIMD_ENABLED
           if (!compute_reciprocal(
                 DESCALE(MULTIPLY16V16((JLONG)qtbl->quantval[i],
                                       (JLONG)aanscales[i]),
-                        CONST_BITS - 3), &dtbl[i]) &&
+                        CONST_BITS - 3), dtbl + i) &&
               fdct->quantize != quantize)
             fdct->quantize = quantize;
 #else
           compute_reciprocal(
             DESCALE(MULTIPLY16V16((JLONG)qtbl->quantval[i],
                                   (JLONG)aanscales[i]),
-                    CONST_BITS-3), &dtbl[i]);
+                    CONST_BITS-3), dtbl + i);
 #endif
 #else
           dtbl[i] = (DCTELEM)
@@ -341,7 +476,7 @@ start_pass_fdctmgr(j_compress_ptr cinfo)
          * What's actually stored is 1/divisor so that the inner loop can
          * use a multiplication rather than a division.
          */
-        FAST_FLOAT *fdtbl;
+        jcdctmgr_fdtbl_view fdtbl;
         int row, col;
         static const double aanscalefactor[DCTSIZE] = {
           1.0, 1.387039845, 1.306562965, 1.175875602,
@@ -349,11 +484,14 @@ start_pass_fdctmgr(j_compress_ptr cinfo)
         };
 
         if (fdct->float_divisors[qtblno] == NULL) {
-          fdct->float_divisors[qtblno] = (FAST_FLOAT *)
-            (*cinfo->mem->alloc_small) ((j_common_ptr)cinfo, JPOOL_IMAGE,
-                                        DCTSIZE2 * sizeof(FAST_FLOAT));
+          fdct->float_divisors[qtblno] = jcdctmgr_fdtbl_from_void
+            ((*cinfo->mem->alloc_small) (jcdctmgr_common(cinfo), JPOOL_IMAGE,
+                                         DCTSIZE2 * sizeof(FAST_FLOAT)),
+             DCTSIZE2);
         }
         fdtbl = fdct->float_divisors[qtblno];
+        if (fdtbl == NULL)
+          J_SAFE_ABORT();
         i = 0;
         for (row = 0; row < DCTSIZE; row++) {
           for (col = 0; col < DCTSIZE; col++) {
@@ -381,13 +519,20 @@ start_pass_fdctmgr(j_compress_ptr cinfo)
 METHODDEF(void)
 convsamp(_JSAMPARRAY sample_data, JDIMENSION start_col, DCTELEM *workspace)
 {
-  register DCTELEM *workspaceptr;
-  register _JSAMPROW elemptr;
+  register jcdctmgr_dtbl_view workspaceptr;
+  register jcdctmgr_row_view elemptr;
   register int elemr;
+  jcdctmgr_array_view samples;
+  jcdctmgr_dtbl_view workspace_view;
 
-  workspaceptr = workspace;
+  if (sample_data == NULL || workspace == NULL)
+    J_SAFE_ABORT();
+  samples = jcdctmgr_rows(sample_data, DCTSIZE);
+  workspace_view = jcdctmgr_dtbl(workspace, DCTSIZE2);
+  workspaceptr = workspace_view;
   for (elemr = 0; elemr < DCTSIZE; elemr++) {
-    elemptr = sample_data[elemr] + start_col;
+    elemptr = jcdctmgr_row(samples[elemr],
+                           (size_t)(start_col + DCTSIZE)) + start_col;
 
 #if DCTSIZE == 8                /* unroll the inner loop */
     *workspaceptr++ = (*elemptr++) - _CENTERJSAMPLE;
@@ -418,7 +563,14 @@ quantize(JCOEFPTR coef_block, DCTELEM *divisors, DCTELEM *workspace)
 {
   int i;
   DCTELEM temp;
-  JCOEFPTR output_ptr = coef_block;
+  jcdctmgr_coef_view output_ptr;
+  jcdctmgr_dtbl_view div_view, workspace_view;
+
+  if (coef_block == NULL || divisors == NULL || workspace == NULL)
+    J_SAFE_ABORT();
+  output_ptr = jcdctmgr_coefs(coef_block, DCTSIZE2);
+  div_view = jcdctmgr_dtbl(divisors, DCTSIZE2 * 4);
+  workspace_view = jcdctmgr_dtbl(workspace, DCTSIZE2);
 
 #if BITS_IN_JSAMPLE == 8
 
@@ -427,10 +579,10 @@ quantize(JCOEFPTR coef_block, DCTELEM *divisors, DCTELEM *workspace)
   UDCTELEM2 product;
 
   for (i = 0; i < DCTSIZE2; i++) {
-    temp = workspace[i];
-    recip = divisors[i + DCTSIZE2 * 0];
-    corr =  divisors[i + DCTSIZE2 * 1];
-    shift = divisors[i + DCTSIZE2 * 3];
+    temp = workspace_view[i];
+    recip = div_view[i + DCTSIZE2 * 0];
+    corr =  div_view[i + DCTSIZE2 * 1];
+    shift = div_view[i + DCTSIZE2 * 3];
 
     if (temp < 0) {
       temp = -temp;
@@ -451,8 +603,8 @@ quantize(JCOEFPTR coef_block, DCTELEM *divisors, DCTELEM *workspace)
   register DCTELEM qval;
 
   for (i = 0; i < DCTSIZE2; i++) {
-    qval = divisors[i];
-    temp = workspace[i];
+    qval = div_view[i];
+    temp = workspace_view[i];
     /* Divide the coefficient value by qval, ensuring proper rounding.
      * Since C does not specify the direction of rounding for negative
      * quotients, we have to force the dividend positive for portability.
@@ -502,9 +654,11 @@ forward_DCT(j_compress_ptr cinfo, jpeg_component_info *compptr,
 /* This version is used for integer DCT implementations. */
 {
   /* This routine is heavily used, so it's worth coding it tightly. */
-  my_fdct_ptr fdct = (my_fdct_ptr)cinfo->fdct;
-  DCTELEM *divisors = fdct->divisors[compptr->quant_tbl_no];
-  DCTELEM *workspace;
+  my_fdct_ptr fdct = jcdctmgr_fdct(cinfo->fdct);
+  jcdctmgr_dtbl_view divisors = fdct->divisors[compptr->quant_tbl_no];
+  jcdctmgr_dtbl_view workspace;
+  jcdctmgr_array_view samples;
+  jcdctmgr_block_view blocks;
   JDIMENSION bi;
 
   /* Make sure the compiler doesn't look up these every pass */
@@ -513,14 +667,18 @@ forward_DCT(j_compress_ptr cinfo, jpeg_component_info *compptr,
   quantize_method_ptr do_quantize = fdct->quantize;
   workspace = fdct->workspace;
 
-  sample_data += start_row;     /* fold in the vertical offset once */
+  if (sample_data == NULL || coef_blocks == NULL)
+    J_SAFE_ABORT();
+  samples = jcdctmgr_rows(sample_data, (size_t)(start_row + DCTSIZE));
+  samples += start_row;         /* fold in the vertical offset once */
+  blocks = jcdctmgr_blocks(coef_blocks, (size_t)num_blocks);
 
   for (bi = 0; bi < num_blocks; bi++, start_col += DCTSIZE) {
     /* Load data into workspace, applying unsigned->signed conversion */
 #ifdef WITH_PROFILE
     cinfo->master->start = getTime();
 #endif
-    (*do_convsamp) (sample_data, start_col, workspace);
+    (*do_convsamp) (samples, start_col, workspace);
 #ifdef WITH_PROFILE
     cinfo->master->convsamp_elapsed += getTime() - cinfo->master->start;
     cinfo->master->convsamp_msamples += (double)DCTSIZE2 / 1000000.;
@@ -540,7 +698,7 @@ forward_DCT(j_compress_ptr cinfo, jpeg_component_info *compptr,
 #ifdef WITH_PROFILE
     cinfo->master->start = getTime();
 #endif
-    (*do_quantize) (coef_blocks[bi], divisors, workspace);
+    (*do_quantize) (jcdctmgr_coefs(blocks[bi], DCTSIZE2), divisors, workspace);
 #ifdef WITH_PROFILE
     cinfo->master->quantize_elapsed += getTime() - cinfo->master->start;
     cinfo->master->quantize_mcoeffs += (double)DCTSIZE2 / 1000000.;
@@ -555,13 +713,20 @@ METHODDEF(void)
 convsamp_float(_JSAMPARRAY sample_data, JDIMENSION start_col,
                FAST_FLOAT *workspace)
 {
-  register FAST_FLOAT *workspaceptr;
-  register _JSAMPROW elemptr;
+  register jcdctmgr_fdtbl_view workspaceptr;
+  register jcdctmgr_row_view elemptr;
   register int elemr;
+  jcdctmgr_array_view samples;
+  jcdctmgr_fdtbl_view workspace_view;
 
-  workspaceptr = workspace;
+  if (sample_data == NULL || workspace == NULL)
+    J_SAFE_ABORT();
+  samples = jcdctmgr_rows(sample_data, DCTSIZE);
+  workspace_view = jcdctmgr_fdtbl(workspace, DCTSIZE2);
+  workspaceptr = workspace_view;
   for (elemr = 0; elemr < DCTSIZE; elemr++) {
-    elemptr = sample_data[elemr] + start_col;
+    elemptr = jcdctmgr_row(samples[elemr],
+                           (size_t)(start_col + DCTSIZE)) + start_col;
 #if DCTSIZE == 8                /* unroll the inner loop */
     *workspaceptr++ = (FAST_FLOAT)((*elemptr++) - _CENTERJSAMPLE);
     *workspaceptr++ = (FAST_FLOAT)((*elemptr++) - _CENTERJSAMPLE);
@@ -588,11 +753,18 @@ quantize_float(JCOEFPTR coef_block, FAST_FLOAT *divisors,
 {
   register FAST_FLOAT temp;
   register int i;
-  register JCOEFPTR output_ptr = coef_block;
+  register jcdctmgr_coef_view output_ptr;
+  jcdctmgr_fdtbl_view div_view, workspace_view;
+
+  if (coef_block == NULL || divisors == NULL || workspace == NULL)
+    J_SAFE_ABORT();
+  output_ptr = jcdctmgr_coefs(coef_block, DCTSIZE2);
+  div_view = jcdctmgr_fdtbl(divisors, DCTSIZE2);
+  workspace_view = jcdctmgr_fdtbl(workspace, DCTSIZE2);
 
   for (i = 0; i < DCTSIZE2; i++) {
     /* Apply the quantization and scaling factor */
-    temp = workspace[i] * divisors[i];
+    temp = workspace_view[i] * div_view[i];
 
     /* Round to nearest integer.
      * Since C does not specify the direction of rounding for negative
@@ -613,9 +785,11 @@ forward_DCT_float(j_compress_ptr cinfo, jpeg_component_info *compptr,
 /* This version is used for floating-point DCT implementations. */
 {
   /* This routine is heavily used, so it's worth coding it tightly. */
-  my_fdct_ptr fdct = (my_fdct_ptr)cinfo->fdct;
-  FAST_FLOAT *divisors = fdct->float_divisors[compptr->quant_tbl_no];
-  FAST_FLOAT *workspace;
+  my_fdct_ptr fdct = jcdctmgr_fdct(cinfo->fdct);
+  jcdctmgr_fdtbl_view divisors = fdct->float_divisors[compptr->quant_tbl_no];
+  jcdctmgr_fdtbl_view workspace;
+  jcdctmgr_array_view samples;
+  jcdctmgr_block_view blocks;
   JDIMENSION bi;
 
 
@@ -625,14 +799,18 @@ forward_DCT_float(j_compress_ptr cinfo, jpeg_component_info *compptr,
   float_quantize_method_ptr do_quantize = fdct->float_quantize;
   workspace = fdct->float_workspace;
 
-  sample_data += start_row;     /* fold in the vertical offset once */
+  if (sample_data == NULL || coef_blocks == NULL)
+    J_SAFE_ABORT();
+  samples = jcdctmgr_rows(sample_data, (size_t)(start_row + DCTSIZE));
+  samples += start_row;         /* fold in the vertical offset once */
+  blocks = jcdctmgr_blocks(coef_blocks, (size_t)num_blocks);
 
   for (bi = 0; bi < num_blocks; bi++, start_col += DCTSIZE) {
     /* Load data into workspace, applying unsigned->signed conversion */
 #ifdef WITH_PROFILE
     cinfo->master->start = getTime();
 #endif
-    (*do_convsamp) (sample_data, start_col, workspace);
+    (*do_convsamp) (samples, start_col, workspace);
 #ifdef WITH_PROFILE
     cinfo->master->convsamp_elapsed += getTime() - cinfo->master->start;
     cinfo->master->convsamp_msamples += (double)DCTSIZE2 / 1000000.;
@@ -652,7 +830,7 @@ forward_DCT_float(j_compress_ptr cinfo, jpeg_component_info *compptr,
 #ifdef WITH_PROFILE
     cinfo->master->start = getTime();
 #endif
-    (*do_quantize) (coef_blocks[bi], divisors, workspace);
+    (*do_quantize) (jcdctmgr_coefs(blocks[bi], DCTSIZE2), divisors, workspace);
 #ifdef WITH_PROFILE
     cinfo->master->quantize_elapsed += getTime() - cinfo->master->start;
     cinfo->master->quantize_mcoeffs += (double)DCTSIZE2 / 1000000.;
@@ -676,10 +854,12 @@ _jinit_forward_dct(j_compress_ptr cinfo)
   if (cinfo->data_precision != BITS_IN_JSAMPLE)
     ERREXIT1(cinfo, JERR_BAD_PRECISION, cinfo->data_precision);
 
-  fdct = (my_fdct_ptr)
-    (*cinfo->mem->alloc_small) ((j_common_ptr)cinfo, JPOOL_IMAGE,
-                                sizeof(my_fdct_controller));
-  cinfo->fdct = (struct jpeg_forward_dct *)fdct;
+  if (cinfo->mem == NULL)
+    J_SAFE_ABORT();
+  fdct = jcdctmgr_fdct_from_void
+    ((*cinfo->mem->alloc_small) (jcdctmgr_common(cinfo), JPOOL_IMAGE,
+                                 sizeof(my_fdct_controller)));
+  cinfo->fdct = &fdct->pub;
   fdct->pub.start_pass = start_pass_fdctmgr;
 
   /* First determine the DCT... */
@@ -687,7 +867,7 @@ _jinit_forward_dct(j_compress_ptr cinfo)
 #ifdef DCT_ISLOW_SUPPORTED
   case JDCT_ISLOW:
     fdct->pub._forward_DCT = forward_DCT;
-#ifdef WITH_SIMD
+#if J_SIMD_ENABLED
     if (!jsimd_set_fdct_islow(cinfo, &fdct->dct))
 #endif
       fdct->dct = _jpeg_fdct_islow;
@@ -696,7 +876,7 @@ _jinit_forward_dct(j_compress_ptr cinfo)
 #ifdef DCT_IFAST_SUPPORTED
   case JDCT_IFAST:
     fdct->pub._forward_DCT = forward_DCT;
-#ifdef WITH_SIMD
+#if J_SIMD_ENABLED
     if (!jsimd_set_fdct_ifast(cinfo, &fdct->dct))
 #endif
       fdct->dct = _jpeg_fdct_ifast;
@@ -705,7 +885,7 @@ _jinit_forward_dct(j_compress_ptr cinfo)
 #ifdef DCT_FLOAT_SUPPORTED
   case JDCT_FLOAT:
     fdct->pub._forward_DCT = forward_DCT_float;
-#ifdef WITH_SIMD
+#if J_SIMD_ENABLED
     if (!jsimd_set_fdct_float(cinfo, &fdct->float_dct))
 #endif
       fdct->float_dct = jpeg_fdct_float;
@@ -725,11 +905,11 @@ _jinit_forward_dct(j_compress_ptr cinfo)
   case JDCT_IFAST:
 #endif
 #if defined(DCT_ISLOW_SUPPORTED) || defined(DCT_IFAST_SUPPORTED)
-#ifdef WITH_SIMD
+#if J_SIMD_ENABLED
     if (!jsimd_set_convsamp(cinfo, &fdct->convsamp))
 #endif
       fdct->convsamp = convsamp;
-#ifdef WITH_SIMD
+#if J_SIMD_ENABLED
     if (!jsimd_set_quantize(cinfo, &fdct->quantize))
 #endif
       fdct->quantize = quantize;
@@ -737,11 +917,11 @@ _jinit_forward_dct(j_compress_ptr cinfo)
 #endif
 #ifdef DCT_FLOAT_SUPPORTED
   case JDCT_FLOAT:
-#ifdef WITH_SIMD
+#if J_SIMD_ENABLED
     if (!jsimd_set_convsamp_float(cinfo, &fdct->float_convsamp))
 #endif
       fdct->float_convsamp = convsamp_float;
-#ifdef WITH_SIMD
+#if J_SIMD_ENABLED
     if (!jsimd_set_quantize_float(cinfo, &fdct->float_quantize))
 #endif
       fdct->float_quantize = quantize_float;
@@ -755,14 +935,14 @@ _jinit_forward_dct(j_compress_ptr cinfo)
   /* Allocate workspace memory */
 #ifdef DCT_FLOAT_SUPPORTED
   if (cinfo->dct_method == JDCT_FLOAT)
-    fdct->float_workspace = (FAST_FLOAT *)
-      (*cinfo->mem->alloc_small) ((j_common_ptr)cinfo, JPOOL_IMAGE,
-                                  sizeof(FAST_FLOAT) * DCTSIZE2);
+    fdct->float_workspace = jcdctmgr_fdtbl_from_void
+      ((*cinfo->mem->alloc_small) (jcdctmgr_common(cinfo), JPOOL_IMAGE,
+                                   sizeof(FAST_FLOAT) * DCTSIZE2), DCTSIZE2);
   else
 #endif
-    fdct->workspace = (DCTELEM *)
-      (*cinfo->mem->alloc_small) ((j_common_ptr)cinfo, JPOOL_IMAGE,
-                                  sizeof(DCTELEM) * DCTSIZE2);
+    fdct->workspace = jcdctmgr_dtbl_from_void
+      ((*cinfo->mem->alloc_small) (jcdctmgr_common(cinfo), JPOOL_IMAGE,
+                                   sizeof(DCTELEM) * DCTSIZE2), DCTSIZE2);
 
   /* Mark divisor tables unallocated */
   for (i = 0; i < NUM_QUANT_TBLS; i++) {

@@ -24,6 +24,49 @@
 #include "jpeglib.h"
 #include "jsamplecomp.h"
 
+/* The common record is the ABI prefix of jpeg_decompress_struct. */
+J_UNSAFE static INLINE j_common_ptr
+jdpostct_common(j_decompress_ptr cinfo)
+{
+  return (j_common_ptr)cinfo;
+}
+
+static INLINE struct jpeg_memory_mgr *
+jdpostct_mem(j_decompress_ptr cinfo)
+{
+  if (cinfo->mem == NULL)
+    J_SAFE_ABORT();
+  return cinfo->mem;
+}
+
+#ifdef __SAFE_C__
+typedef _JSAMPROW * __bidi_indexable jdpostct_row_view;
+#else
+typedef _JSAMPROW *jdpostct_row_view;
+#endif
+
+J_UNSAFE static INLINE jdpostct_row_view
+jdpostct_rows(_JSAMPARRAY p, size_t count)
+{
+  return J_FORGE_BIDI(_JSAMPROW *, p, count);
+}
+
+J_UNSAFE static INLINE _JSAMPARRAY
+jdpostct_sarray_from_sarray(JSAMPARRAY p, size_t count)
+{
+  return J_FORGE_BIDI(_JSAMPROW *, p, count);
+}
+
+#undef ERREXIT
+#define ERREXIT(cinfo, code) \
+  ((cinfo)->err->msg_code = (code), \
+   (*(cinfo)->err->error_exit) (jdpostct_common(cinfo)))
+#undef ERREXIT1
+#define ERREXIT1(cinfo, code, p1) \
+  ((cinfo)->err->msg_code = (code), \
+   (cinfo)->err->msg_parm.i[0] = (p1), \
+   (*(cinfo)->err->error_exit) (jdpostct_common(cinfo)))
+
 
 #if BITS_IN_JSAMPLE != 16 || defined(D_LOSSLESS_SUPPORTED)
 
@@ -46,6 +89,19 @@ typedef struct {
 } my_post_controller;
 
 typedef my_post_controller *my_post_ptr;
+
+/* Private and public post controllers share an ABI prefix. */
+J_UNSAFE static INLINE my_post_ptr
+jdpostct_post(struct jpeg_d_post_controller *p)
+{
+  return (my_post_ptr)p;
+}
+
+J_UNSAFE static INLINE my_post_ptr
+jdpostct_post_from_void(void *p)
+{
+  return (my_post_ptr)p;
+}
 
 
 /* Forward declarations */
@@ -83,7 +139,7 @@ METHODDEF(void) post_process_2pass(j_decompress_ptr cinfo,
 METHODDEF(void)
 start_pass_dpost(j_decompress_ptr cinfo, J_BUF_MODE pass_mode)
 {
-  my_post_ptr post = (my_post_ptr)cinfo->post;
+  my_post_ptr post = jdpostct_post(cinfo->post);
 
   switch (pass_mode) {
   case JBUF_PASS_THRU:
@@ -96,9 +152,10 @@ start_pass_dpost(j_decompress_ptr cinfo, J_BUF_MODE pass_mode)
        * allocate a strip buffer.  Use the virtual-array buffer as workspace.
        */
       if (post->buffer == NULL) {
-        post->buffer = (_JSAMPARRAY)(*cinfo->mem->access_virt_sarray)
-          ((j_common_ptr)cinfo, post->whole_image,
-           (JDIMENSION)0, post->strip_height, TRUE);
+        post->buffer = jdpostct_sarray_from_sarray
+          ((*jdpostct_mem(cinfo)->access_virt_sarray)
+           (jdpostct_common(cinfo), post->whole_image,
+            (JDIMENSION)0, post->strip_height, TRUE), post->strip_height);
       }
     } else
 #endif
@@ -144,8 +201,16 @@ post_process_1pass(j_decompress_ptr cinfo, _JSAMPIMAGE input_buf,
                    JDIMENSION in_row_groups_avail, _JSAMPARRAY output_buf,
                    JDIMENSION *out_row_ctr, JDIMENSION out_rows_avail)
 {
-  my_post_ptr post = (my_post_ptr)cinfo->post;
+  my_post_ptr post = jdpostct_post(cinfo->post);
   JDIMENSION num_rows, max_rows;
+  JDIMENSION out_offset;
+  jdpostct_row_view buffer, output;
+
+  if (out_row_ctr == NULL || output_buf == NULL || post->buffer == NULL)
+    J_SAFE_ABORT();
+  buffer = jdpostct_rows(post->buffer, post->strip_height);
+  output = jdpostct_rows(output_buf, out_rows_avail);
+  out_offset = *out_row_ctr;
 
   /* Fill the buffer, but not more than what we can dump out in one go. */
   /* Note we rely on the upsampler to detect bottom of image. */
@@ -154,11 +219,11 @@ post_process_1pass(j_decompress_ptr cinfo, _JSAMPIMAGE input_buf,
     max_rows = post->strip_height;
   num_rows = 0;
   (*cinfo->upsample->_upsample) (cinfo, input_buf, in_row_group_ctr,
-                                 in_row_groups_avail, post->buffer, &num_rows,
+                                 in_row_groups_avail, buffer, &num_rows,
                                  max_rows);
   /* Quantize and emit data. */
-  (*cinfo->cquantize->_color_quantize) (cinfo, post->buffer,
-                                        output_buf + *out_row_ctr,
+  (*cinfo->cquantize->_color_quantize) (cinfo, buffer,
+                                        output + out_offset,
                                         (int)num_rows);
   *out_row_ctr += num_rows;
 }
@@ -178,27 +243,32 @@ post_process_prepass(j_decompress_ptr cinfo, _JSAMPIMAGE input_buf,
                      JDIMENSION in_row_groups_avail, _JSAMPARRAY output_buf,
                      JDIMENSION *out_row_ctr, JDIMENSION out_rows_avail)
 {
-  my_post_ptr post = (my_post_ptr)cinfo->post;
+  my_post_ptr post = jdpostct_post(cinfo->post);
   JDIMENSION old_next_row, num_rows;
+  jdpostct_row_view buffer;
 
   /* Reposition virtual buffer if at start of strip. */
   if (post->next_row == 0) {
-    post->buffer = (_JSAMPARRAY)(*cinfo->mem->access_virt_sarray)
-        ((j_common_ptr)cinfo, post->whole_image,
-         post->starting_row, post->strip_height, TRUE);
+    post->buffer = jdpostct_sarray_from_sarray
+      ((*jdpostct_mem(cinfo)->access_virt_sarray)
+       (jdpostct_common(cinfo), post->whole_image,
+        post->starting_row, post->strip_height, TRUE), post->strip_height);
   }
+  if (post->buffer == NULL)
+    J_SAFE_ABORT();
+  buffer = jdpostct_rows(post->buffer, post->strip_height);
 
   /* Upsample some data (up to a strip height's worth). */
   old_next_row = post->next_row;
   (*cinfo->upsample->_upsample) (cinfo, input_buf, in_row_group_ctr,
-                                 in_row_groups_avail, post->buffer,
+                                 in_row_groups_avail, buffer,
                                  &post->next_row, post->strip_height);
 
   /* Allow quantizer to scan new data.  No data is emitted, */
   /* but we advance out_row_ctr so outer loop can tell when we're done. */
   if (post->next_row > old_next_row) {
     num_rows = post->next_row - old_next_row;
-    (*cinfo->cquantize->_color_quantize) (cinfo, post->buffer + old_next_row,
+    (*cinfo->cquantize->_color_quantize) (cinfo, buffer + old_next_row,
                                           (_JSAMPARRAY)NULL, (int)num_rows);
     *out_row_ctr += num_rows;
   }
@@ -221,15 +291,23 @@ post_process_2pass(j_decompress_ptr cinfo, _JSAMPIMAGE input_buf,
                    JDIMENSION in_row_groups_avail, _JSAMPARRAY output_buf,
                    JDIMENSION *out_row_ctr, JDIMENSION out_rows_avail)
 {
-  my_post_ptr post = (my_post_ptr)cinfo->post;
+  my_post_ptr post = jdpostct_post(cinfo->post);
   JDIMENSION num_rows, max_rows;
+  JDIMENSION out_offset;
+  jdpostct_row_view buffer, output;
 
   /* Reposition virtual buffer if at start of strip. */
   if (post->next_row == 0) {
-    post->buffer = (_JSAMPARRAY)(*cinfo->mem->access_virt_sarray)
-        ((j_common_ptr)cinfo, post->whole_image,
-         post->starting_row, post->strip_height, FALSE);
+    post->buffer = jdpostct_sarray_from_sarray
+      ((*jdpostct_mem(cinfo)->access_virt_sarray)
+       (jdpostct_common(cinfo), post->whole_image,
+        post->starting_row, post->strip_height, FALSE), post->strip_height);
   }
+  if (out_row_ctr == NULL || output_buf == NULL || post->buffer == NULL)
+    J_SAFE_ABORT();
+  buffer = jdpostct_rows(post->buffer, post->strip_height);
+  output = jdpostct_rows(output_buf, out_rows_avail);
+  out_offset = *out_row_ctr;
 
   /* Determine number of rows to emit. */
   num_rows = post->strip_height - post->next_row; /* available in strip */
@@ -242,8 +320,8 @@ post_process_2pass(j_decompress_ptr cinfo, _JSAMPIMAGE input_buf,
     num_rows = max_rows;
 
   /* Quantize and emit data. */
-  (*cinfo->cquantize->_color_quantize) (cinfo, post->buffer + post->next_row,
-                                        output_buf + *out_row_ctr,
+  (*cinfo->cquantize->_color_quantize) (cinfo, buffer + post->next_row,
+                                        output + out_offset,
                                         (int)num_rows);
   *out_row_ctr += num_rows;
 
@@ -283,13 +361,12 @@ _jinit_d_post_controller(j_decompress_ptr cinfo, boolean need_full_buffer)
       ERREXIT1(cinfo, JERR_BAD_PRECISION, cinfo->data_precision);
   }
 
-  post = (my_post_ptr)
-    (*cinfo->mem->alloc_small) ((j_common_ptr)cinfo, JPOOL_IMAGE,
-                                sizeof(my_post_controller));
-  cinfo->post = (struct jpeg_d_post_controller *)post;
+  post = jdpostct_post_from_void
+    ((*jdpostct_mem(cinfo)->alloc_small) (jdpostct_common(cinfo), JPOOL_IMAGE,
+                                           sizeof(my_post_controller)));
+  memset(post, 0, sizeof(my_post_controller));
+  cinfo->post = &post->pub;
   post->pub.start_pass = start_pass_dpost;
-  post->whole_image = NULL;     /* flag for no virtual arrays */
-  post->buffer = NULL;          /* flag for no strip buffer */
 
   /* Create the quantization buffer, if needed */
   if (cinfo->quantize_colors) {
@@ -303,8 +380,8 @@ _jinit_d_post_controller(j_decompress_ptr cinfo, boolean need_full_buffer)
       /* Two-pass color quantization: need full-image storage. */
       /* We round up the number of rows to a multiple of the strip height. */
 #ifdef QUANT_2PASS_SUPPORTED
-      post->whole_image = (*cinfo->mem->request_virt_sarray)
-        ((j_common_ptr)cinfo, JPOOL_IMAGE, FALSE,
+      post->whole_image = (*jdpostct_mem(cinfo)->request_virt_sarray)
+        (jdpostct_common(cinfo), JPOOL_IMAGE, FALSE,
          cinfo->output_width * cinfo->out_color_components,
          (JDIMENSION)jround_up((long)cinfo->output_height,
                                (long)post->strip_height),
@@ -314,10 +391,11 @@ _jinit_d_post_controller(j_decompress_ptr cinfo, boolean need_full_buffer)
 #endif /* QUANT_2PASS_SUPPORTED */
     } else {
       /* One-pass color quantization: just make a strip buffer. */
-      post->buffer = (_JSAMPARRAY)(*cinfo->mem->alloc_sarray)
-        ((j_common_ptr)cinfo, JPOOL_IMAGE,
-         cinfo->output_width * cinfo->out_color_components,
-         post->strip_height);
+      post->buffer = jdpostct_sarray_from_sarray
+        ((*jdpostct_mem(cinfo)->alloc_sarray)
+         (jdpostct_common(cinfo), JPOOL_IMAGE,
+          cinfo->output_width * cinfo->out_color_components,
+          post->strip_height), post->strip_height);
     }
 #else
     ERREXIT(cinfo, JERR_NOTIMPL);

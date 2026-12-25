@@ -65,11 +65,14 @@ ALIGN(16) static const int16_t jsimd_idct_2x2_neon_consts[] = {
   -F_0_720, F_0_850, -F_1_272, F_3_624
 };
 
-HIDDEN void
-jsimd_idct_2x2_neon(void *dct_table, JCOEFPTR coef_block,
-                    JSAMPARRAY output_buf, JDIMENSION output_col)
+HIDDEN J_SIMD_UNSAFE void
+jsimd_idct_2x2_neon(void *dct_table_arg, JCOEFPTR coef_block_arg,
+                    JSAMPARRAY output_buf_arg, JDIMENSION output_col)
 {
-  ISLOW_MULT_TYPE *quantptr = dct_table;
+  /* The core supplies a 64-coefficient block, quantizer, and 2x2 output. */
+  jsimd_coef coef_block = coef_block_arg;
+  jsimd_rows output_buf = (jsimd_rows)(void *)output_buf_arg;
+  jsimd_s16 quantptr = (jsimd_s16)dct_table_arg;
 
   /* Load DCT coefficients. */
   int16x8_t row0 = vld1q_s16(coef_block + 0 * DCTSIZE);
@@ -186,11 +189,14 @@ ALIGN(16) static const int16_t jsimd_idct_4x4_neon_consts[] = {
   F_0_899,  F_2_562,        0,        0
 };
 
-HIDDEN void
-jsimd_idct_4x4_neon(void *dct_table, JCOEFPTR coef_block,
-                    JSAMPARRAY output_buf, JDIMENSION output_col)
+HIDDEN J_SIMD_UNSAFE void
+jsimd_idct_4x4_neon(void *dct_table_arg, JCOEFPTR coef_block_arg,
+                    JSAMPARRAY output_buf_arg, JDIMENSION output_col)
 {
-  ISLOW_MULT_TYPE *quantptr = dct_table;
+  /* The core supplies a 64-coefficient block, quantizer, and 4x4 output. */
+  jsimd_coef coef_block = coef_block_arg;
+  jsimd_rows output_buf = (jsimd_rows)(void *)output_buf_arg;
+  jsimd_s16 quantptr = (jsimd_s16)dct_table_arg;
 
   /* Load DCT coefficients. */
   int16x8_t row0  = vld1q_s16(coef_block + 0 * DCTSIZE);
@@ -469,10 +475,10 @@ jsimd_idct_4x4_neon(void *dct_table, JCOEFPTR coef_block,
   } };
 
   /* Store 4x4 block to memory. */
-  JSAMPROW outptr0 = output_buf[0] + output_col;
-  JSAMPROW outptr1 = output_buf[1] + output_col;
-  JSAMPROW outptr2 = output_buf[2] + output_col;
-  JSAMPROW outptr3 = output_buf[3] + output_col;
+  jsimd_row outptr0 = output_buf[0] + output_col;
+  jsimd_row outptr1 = output_buf[1] + output_col;
+  jsimd_row outptr2 = output_buf[2] + output_col;
+  jsimd_row outptr3 = output_buf[3] + output_col;
   vst2_lane_u16((uint16_t *)outptr0, output_01_23, 0);
   vst2_lane_u16((uint16_t *)outptr1, output_01_23, 1);
   vst2_lane_u16((uint16_t *)outptr2, output_01_23, 2);

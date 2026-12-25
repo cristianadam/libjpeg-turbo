@@ -103,7 +103,7 @@ round_up_pow2(size_t a, size_t b)
 typedef struct small_pool_struct *small_pool_ptr;
 
 typedef struct small_pool_struct {
-  small_pool_ptr next;          /* next in list of pools */
+  small_pool_ptr J_NULLABLE next; /* next in list of pools */
   size_t bytes_used;            /* how many bytes already used within pool */
   size_t bytes_left;            /* bytes still available in this pool */
 } small_pool_hdr;
@@ -111,7 +111,7 @@ typedef struct small_pool_struct {
 typedef struct large_pool_struct *large_pool_ptr;
 
 typedef struct large_pool_struct {
-  large_pool_ptr next;          /* next in list of pools */
+  large_pool_ptr J_NULLABLE next; /* next in list of pools */
   size_t bytes_used;            /* how many bytes already used within pool */
   size_t bytes_left;            /* bytes still available in this pool */
 } large_pool_hdr;
@@ -124,16 +124,16 @@ typedef struct {
   struct jpeg_memory_mgr pub;   /* public fields */
 
   /* Each pool identifier (lifetime class) names a linked list of pools. */
-  small_pool_ptr small_list[JPOOL_NUMPOOLS];
-  large_pool_ptr large_list[JPOOL_NUMPOOLS];
+  small_pool_ptr J_NULLABLE small_list[JPOOL_NUMPOOLS];
+  large_pool_ptr J_NULLABLE large_list[JPOOL_NUMPOOLS];
 
   /* Since we only have one lifetime class of virtual arrays, only one
    * linked list is necessary (for each datatype).  Note that the virtual
    * array control blocks being linked together are actually stored somewhere
    * in the small-pool list.
    */
-  jvirt_sarray_ptr virt_sarray_list;
-  jvirt_barray_ptr virt_barray_list;
+  jvirt_sarray_ptr J_NULLABLE virt_sarray_list;
+  jvirt_barray_ptr J_NULLABLE virt_barray_list;
 
   /* This counts total space obtained from jpeg_get_small/large */
   size_t total_space_allocated;
@@ -154,40 +154,144 @@ typedef my_memory_mgr *my_mem_ptr;
  * inside the backing_store_info struct.
  */
 
-struct jvirt_sarray_control {
-  JSAMPARRAY mem_buffer;        /* => the in-memory buffer (if
-                                   cinfo->data_precision > 8, then this is
-                                   actually a J12SAMPARRAY or a
-                                   J16SAMPARRAY) */
-  JDIMENSION rows_in_array;     /* total virtual array height */
-  JDIMENSION samplesperrow;     /* width of array (and of memory buffer) */
-  JDIMENSION maxaccess;         /* max rows accessed by access_virt_sarray */
-  JDIMENSION rows_in_mem;       /* height of memory buffer */
-  JDIMENSION rowsperchunk;      /* allocation chunk size in mem_buffer */
-  JDIMENSION cur_start_row;     /* first logical row # in the buffer */
-  JDIMENSION first_undef_row;   /* row # of first uninitialized row */
-  boolean pre_zero;             /* pre-zero mode requested? */
-  boolean dirty;                /* do current buffer contents need written? */
-  boolean b_s_open;             /* is backing-store data valid? */
-  jvirt_sarray_ptr next;        /* link to next virtual sarray control block */
-  backing_store_info b_s_info;  /* System-dependent control info */
-};
+/* Bounded views are local to these routines.  The public allocator API still
+ * returns plain pointers; each caller forges the view using the byte count it
+ * requested, so no public structure layout changes. */
+#ifdef __SAFE_C__
+typedef char * __bidi_indexable jmemmgr_byte_view;
+typedef JSAMPROW * __bidi_indexable jmemmgr_sarray_view;
+typedef JSAMPLE * __bidi_indexable jmemmgr_srow_view;
+typedef J12SAMPROW * __bidi_indexable jmemmgr_sarray12_view;
+typedef J12SAMPLE * __bidi_indexable jmemmgr_srow12_view;
+typedef J16SAMPROW * __bidi_indexable jmemmgr_sarray16_view;
+typedef J16SAMPLE * __bidi_indexable jmemmgr_srow16_view;
+typedef JBLOCKROW * __bidi_indexable jmemmgr_barray_view;
+typedef JBLOCK * __bidi_indexable jmemmgr_brow_view;
+#else
+typedef char *jmemmgr_byte_view;
+typedef JSAMPARRAY jmemmgr_sarray_view;
+typedef JSAMPROW jmemmgr_srow_view;
+typedef J12SAMPARRAY jmemmgr_sarray12_view;
+typedef J12SAMPROW jmemmgr_srow12_view;
+typedef J16SAMPARRAY jmemmgr_sarray16_view;
+typedef J16SAMPROW jmemmgr_srow16_view;
+typedef JBLOCKARRAY jmemmgr_barray_view;
+typedef JBLOCKROW jmemmgr_brow_view;
+#endif
 
-struct jvirt_barray_control {
-  JBLOCKARRAY mem_buffer;       /* => the in-memory buffer */
-  JDIMENSION rows_in_array;     /* total virtual array height */
-  JDIMENSION blocksperrow;      /* width of array (and of memory buffer) */
-  JDIMENSION maxaccess;         /* max rows accessed by access_virt_barray */
-  JDIMENSION rows_in_mem;       /* height of memory buffer */
-  JDIMENSION rowsperchunk;      /* allocation chunk size in mem_buffer */
-  JDIMENSION cur_start_row;     /* first logical row # in the buffer */
-  JDIMENSION first_undef_row;   /* row # of first uninitialized row */
-  boolean pre_zero;             /* pre-zero mode requested? */
-  boolean dirty;                /* do current buffer contents need written? */
-  boolean b_s_open;             /* is backing-store data valid? */
-  jvirt_barray_ptr next;        /* link to next virtual barray control block */
-  backing_store_info b_s_info;  /* System-dependent control info */
-};
+/* cinfo->mem is nullable only before initialization and after destruction. */
+J_UNSAFE static INLINE my_mem_ptr
+jmemmgr_mem(j_common_ptr cinfo)
+{
+  if (cinfo->mem == NULL)
+    J_SAFE_ABORT();
+  /* The manager was allocated as my_memory_mgr by jinit_memory_mgr(). */
+  return (my_mem_ptr)cinfo->mem;
+}
+
+J_UNSAFE static INLINE j_decompress_ptr
+jmemmgr_decompress(j_common_ptr cinfo)
+{
+  /* The common initial fields are shared by both master structures. */
+  return (j_decompress_ptr)cinfo;
+}
+
+J_UNSAFE static INLINE j_compress_ptr
+jmemmgr_compress(j_common_ptr cinfo)
+{
+  /* The common initial fields are shared by both master structures. */
+  return (j_compress_ptr)cinfo;
+}
+
+/* jpeg_get_small/large return bytes.  Forge the requested allocation before
+ * reinterpreting it as a pool header; the header's next link is nullable. */
+J_UNSAFE static INLINE struct small_pool_struct *J_NULLABLE
+jmemmgr_small_pool(void *J_NULLABLE p, size_t bytes)
+{
+  struct small_pool_struct *J_NULLABLE hdr = NULL;
+  if (p == NULL)
+    return NULL;
+#ifdef __SAFE_C__
+  void * __bidi_indexable view;
+#else
+  void *view;
+#endif
+  view = J_FORGE_BYTES(void *, p, bytes);
+  hdr = (struct small_pool_struct *)view;
+  return hdr;
+}
+
+J_UNSAFE static INLINE struct large_pool_struct *J_NULLABLE
+jmemmgr_large_pool(void *J_NULLABLE p, size_t bytes)
+{
+  struct large_pool_struct *J_NULLABLE hdr = NULL;
+  if (p == NULL)
+    return NULL;
+#ifdef __SAFE_C__
+  void * __bidi_indexable view;
+#else
+  void *view;
+#endif
+  view = J_FORGE_BYTES(void *, p, bytes);
+  hdr = (struct large_pool_struct *)view;
+  return hdr;
+}
+
+/* Pool data starts after the header and alignment padding.  The view covers
+ * the complete pool, including the slop bytes, and is advanced only within
+ * that allocation. */
+J_UNSAFE static INLINE jmemmgr_byte_view
+jmemmgr_small_data(small_pool_ptr hdr, size_t bytes)
+{
+  jmemmgr_byte_view view;
+  void *J_SINGLE raw;
+  if (hdr == NULL)
+    J_SAFE_ABORT();
+  raw = (void *)hdr;
+  view = J_FORGE_BYTES(char *, (char *)raw, bytes);
+  view += sizeof(small_pool_hdr);
+  if ((size_t)view % ALIGN_SIZE)
+    view += ALIGN_SIZE - (size_t)view % ALIGN_SIZE;
+  view += hdr->bytes_used;
+  return view;
+}
+
+J_UNSAFE static INLINE jmemmgr_byte_view
+jmemmgr_large_data(large_pool_ptr hdr, size_t bytes)
+{
+  jmemmgr_byte_view view;
+  void *J_SINGLE raw;
+  if (hdr == NULL)
+    J_SAFE_ABORT();
+  raw = (void *)hdr;
+  view = J_FORGE_BYTES(char *, (char *)raw, bytes);
+  view += sizeof(large_pool_hdr);
+  if ((size_t)view % ALIGN_SIZE)
+    view += ALIGN_SIZE - (size_t)view % ALIGN_SIZE;
+  return view;
+}
+
+/* The system allocator takes void *, although these objects contain links.
+ * Keep that allocator trust boundary in one helper per object kind. */
+J_UNSAFE static INLINE void
+jmemmgr_free_small_pool(j_common_ptr cinfo, small_pool_ptr J_NULLABLE p,
+                        size_t bytes)
+{
+  jpeg_free_small(cinfo, (void *)p, bytes);
+}
+
+J_UNSAFE static INLINE void
+jmemmgr_free_large_pool(j_common_ptr cinfo, large_pool_ptr J_NULLABLE p,
+                        size_t bytes)
+{
+  jpeg_free_large(cinfo, (void *)p, bytes);
+}
+
+J_UNSAFE static INLINE void
+jmemmgr_free_manager(j_common_ptr cinfo, my_mem_ptr J_NULLABLE p)
+{
+  jpeg_free_small(cinfo, (void *)p, sizeof(my_memory_mgr));
+}
 
 
 #ifdef MEM_STATS                /* optional extra stuff for statistics */
@@ -195,7 +299,7 @@ struct jvirt_barray_control {
 LOCAL(void)
 print_mem_stats(j_common_ptr cinfo, int pool_id)
 {
-  my_mem_ptr mem = (my_mem_ptr)cinfo->mem;
+  my_mem_ptr mem = jmemmgr_mem(cinfo);
   small_pool_ptr shdr_ptr;
   large_pool_ptr lhdr_ptr;
 
@@ -267,10 +371,12 @@ METHODDEF(void *)
 alloc_small(j_common_ptr cinfo, int pool_id, size_t sizeofobject)
 /* Allocate a "small" object */
 {
-  my_mem_ptr mem = (my_mem_ptr)cinfo->mem;
+  my_mem_ptr mem = jmemmgr_mem(cinfo);
   small_pool_ptr hdr_ptr, prev_hdr_ptr;
-  char *data_ptr;
+  jmemmgr_byte_view data_view;
+  void *J_SINGLE allocation;
   size_t min_request, slop;
+  size_t pool_bytes;
 
   /*
    * Round up the requested size to a multiple of ALIGN_SIZE in order
@@ -282,17 +388,24 @@ alloc_small(j_common_ptr cinfo, int pool_id, size_t sizeofobject)
     /* This prevents overflow/wrap-around in round_up_pow2() if sizeofobject
        is close to SIZE_MAX. */
     out_of_memory(cinfo, 7);
+    J_SAFE_ABORT();
   }
   sizeofobject = round_up_pow2(sizeofobject, ALIGN_SIZE);
 
   /* Check for unsatisfiable request (do now to ensure no overflow below) */
   if ((sizeof(small_pool_hdr) + sizeofobject + ALIGN_SIZE - 1) >
       MAX_ALLOC_CHUNK)
-    out_of_memory(cinfo, 1);    /* request exceeds malloc's ability */
+    {
+      out_of_memory(cinfo, 1);  /* request exceeds malloc's ability */
+      J_SAFE_ABORT();
+    }
 
   /* See if space is available in any existing pool */
   if (pool_id < 0 || pool_id >= JPOOL_NUMPOOLS)
-    ERREXIT1(cinfo, JERR_BAD_POOL_ID, pool_id); /* safety check */
+    {
+      ERREXIT1(cinfo, JERR_BAD_POOL_ID, pool_id); /* safety check */
+      J_SAFE_ABORT();
+    }
   prev_hdr_ptr = NULL;
   hdr_ptr = mem->small_list[pool_id];
   while (hdr_ptr != NULL) {
@@ -315,13 +428,20 @@ alloc_small(j_common_ptr cinfo, int pool_id, size_t sizeofobject)
       slop = (size_t)(MAX_ALLOC_CHUNK - min_request);
     /* Try to get space, if fail reduce slop and try again */
     for (;;) {
-      hdr_ptr = (small_pool_ptr)jpeg_get_small(cinfo, min_request + slop);
-      if (hdr_ptr != NULL)
+      allocation = jpeg_get_small(cinfo, min_request + slop);
+      if (allocation != NULL) {
+        hdr_ptr = jmemmgr_small_pool(allocation, min_request + slop);
         break;
+      }
       slop /= 2;
       if (slop < MIN_SLOP)      /* give up when it gets real small */
-        out_of_memory(cinfo, 2); /* jpeg_get_small failed */
+        {
+          out_of_memory(cinfo, 2); /* jpeg_get_small failed */
+          J_SAFE_ABORT();
+        }
     }
+    if (hdr_ptr == NULL)
+      J_SAFE_ABORT();
     mem->total_space_allocated += min_request + slop;
     /* Success, initialize the new pool header and add to end of list */
     hdr_ptr->next = NULL;
@@ -334,15 +454,19 @@ alloc_small(j_common_ptr cinfo, int pool_id, size_t sizeofobject)
   }
 
   /* OK, allocate the object from the current pool */
-  data_ptr = (char *)hdr_ptr; /* point to first data byte in pool... */
-  data_ptr += sizeof(small_pool_hdr); /* ...by skipping the header... */
-  if ((size_t)data_ptr % ALIGN_SIZE) /* ...and adjust for alignment */
-    data_ptr += ALIGN_SIZE - (size_t)data_ptr % ALIGN_SIZE;
-  data_ptr += hdr_ptr->bytes_used; /* point to place for object */
+  if (hdr_ptr == NULL)
+    J_SAFE_ABORT();
+  pool_bytes = hdr_ptr->bytes_used + hdr_ptr->bytes_left +
+               sizeof(small_pool_hdr) + ALIGN_SIZE - 1;
+  data_view = jmemmgr_small_data(hdr_ptr, pool_bytes);
   hdr_ptr->bytes_used += sizeofobject;
   hdr_ptr->bytes_left -= sizeofobject;
 
-  return (void *)data_ptr;
+  /* The allocator API returns a plain pointer.  Its caller forges a new view
+   * with the requested object size before using it. */
+  J_UNSAFE_BEGIN
+  return J_FORGE_SINGLE(void *, data_view);
+  J_UNSAFE_END;
 }
 
 
@@ -364,9 +488,11 @@ METHODDEF(void *)
 alloc_large(j_common_ptr cinfo, int pool_id, size_t sizeofobject)
 /* Allocate a "large" object */
 {
-  my_mem_ptr mem = (my_mem_ptr)cinfo->mem;
+  my_mem_ptr mem = jmemmgr_mem(cinfo);
   large_pool_ptr hdr_ptr;
-  char *data_ptr;
+  jmemmgr_byte_view data_view;
+  void *J_SINGLE allocation;
+  size_t pool_bytes;
 
   /*
    * Round up the requested size to a multiple of ALIGN_SIZE so that
@@ -377,25 +503,34 @@ alloc_large(j_common_ptr cinfo, int pool_id, size_t sizeofobject)
     /* This prevents overflow/wrap-around in round_up_pow2() if sizeofobject
        is close to SIZE_MAX. */
     out_of_memory(cinfo, 8);
+    J_SAFE_ABORT();
   }
   sizeofobject = round_up_pow2(sizeofobject, ALIGN_SIZE);
 
   /* Check for unsatisfiable request (do now to ensure no overflow below) */
   if ((sizeof(large_pool_hdr) + sizeofobject + ALIGN_SIZE - 1) >
       MAX_ALLOC_CHUNK)
-    out_of_memory(cinfo, 3);    /* request exceeds malloc's ability */
+    {
+      out_of_memory(cinfo, 3);  /* request exceeds malloc's ability */
+      J_SAFE_ABORT();
+    }
 
   /* Always make a new pool */
   if (pool_id < 0 || pool_id >= JPOOL_NUMPOOLS)
-    ERREXIT1(cinfo, JERR_BAD_POOL_ID, pool_id); /* safety check */
+    {
+      ERREXIT1(cinfo, JERR_BAD_POOL_ID, pool_id); /* safety check */
+      J_SAFE_ABORT();
+    }
 
-  hdr_ptr = (large_pool_ptr)jpeg_get_large(cinfo, sizeofobject +
-                                           sizeof(large_pool_hdr) +
-                                           ALIGN_SIZE - 1);
+  pool_bytes = sizeofobject + sizeof(large_pool_hdr) + ALIGN_SIZE - 1;
+  allocation = jpeg_get_large(cinfo, pool_bytes);
+  hdr_ptr = jmemmgr_large_pool(allocation, pool_bytes);
   if (hdr_ptr == NULL)
-    out_of_memory(cinfo, 4);    /* jpeg_get_large failed */
-  mem->total_space_allocated += sizeofobject + sizeof(large_pool_hdr) +
-                                ALIGN_SIZE - 1;
+    {
+      out_of_memory(cinfo, 4);  /* jpeg_get_large failed */
+      J_SAFE_ABORT();
+    }
+  mem->total_space_allocated += pool_bytes;
 
   /* Success, initialize the new pool header and add to list */
   hdr_ptr->next = mem->large_list[pool_id];
@@ -406,12 +541,178 @@ alloc_large(j_common_ptr cinfo, int pool_id, size_t sizeofobject)
   hdr_ptr->bytes_left = 0;
   mem->large_list[pool_id] = hdr_ptr;
 
-  data_ptr = (char *)hdr_ptr; /* point to first data byte in pool... */
-  data_ptr += sizeof(small_pool_hdr); /* ...by skipping the header... */
-  if ((size_t)data_ptr % ALIGN_SIZE) /* ...and adjust for alignment */
-    data_ptr += ALIGN_SIZE - (size_t)data_ptr % ALIGN_SIZE;
+  data_view = jmemmgr_large_data(hdr_ptr, pool_bytes);
 
-  return (void *)data_ptr;
+  J_UNSAFE_BEGIN
+  return J_FORGE_SINGLE(void *, data_view);
+  J_UNSAFE_END;
+}
+
+
+/* Re-forge an existing row-pointer array using its row count. */
+J_UNSAFE static INLINE jmemmgr_sarray_view
+jmemmgr_sarray_view_from(JSAMPARRAY J_NULLABLE p, size_t count)
+{
+  if (p == NULL)
+    J_SAFE_ABORT();
+  return J_FORGE_BIDI(JSAMPROW *, p, count);
+}
+
+J_UNSAFE static INLINE jmemmgr_sarray12_view
+jmemmgr_sarray12_view_from(JSAMPARRAY J_NULLABLE p, size_t count)
+{
+  if (p == NULL)
+    J_SAFE_ABORT();
+  /* The public field is JSAMPARRAY even for 12-bit sample storage. */
+  return J_FORGE_BIDI(J12SAMPROW *, (void *)p, count);
+}
+
+J_UNSAFE static INLINE jmemmgr_sarray16_view
+jmemmgr_sarray16_view_from(JSAMPARRAY J_NULLABLE p, size_t count)
+{
+  if (p == NULL)
+    J_SAFE_ABORT();
+  return J_FORGE_BIDI(J16SAMPROW *, (void *)p, count);
+}
+
+J_UNSAFE static INLINE jmemmgr_barray_view
+jmemmgr_barray_view_from(JBLOCKARRAY J_NULLABLE p, size_t count)
+{
+  if (p == NULL)
+    J_SAFE_ABORT();
+  return J_FORGE_BIDI(JBLOCKROW *, p, count);
+}
+
+/* Each allocation helper pairs the allocator's byte request with the typed
+ * bounded view used by the caller. */
+J_UNSAFE static INLINE jmemmgr_sarray_view
+jmemmgr_alloc_sarray_view(j_common_ptr cinfo, int pool_id, size_t count)
+{
+  void *J_SINGLE p = alloc_small(cinfo, pool_id, count * sizeof(JSAMPROW));
+  if (p == NULL)
+    J_SAFE_ABORT();
+  return J_FORGE_BIDI(JSAMPROW *, p, count);
+}
+
+J_UNSAFE static INLINE jmemmgr_srow_view
+jmemmgr_alloc_srow_view(j_common_ptr cinfo, int pool_id, size_t count,
+                        size_t sample_size)
+{
+  void *J_SINGLE p = alloc_large(cinfo, pool_id, count * sample_size);
+  if (p == NULL)
+    J_SAFE_ABORT();
+  return J_FORGE_BIDI(JSAMPLE *, p, count);
+}
+
+J_UNSAFE static INLINE jmemmgr_sarray12_view
+jmemmgr_alloc_sarray12_view(j_common_ptr cinfo, int pool_id, size_t count)
+{
+  void *J_SINGLE p = alloc_small(cinfo, pool_id, count * sizeof(J12SAMPROW));
+  if (p == NULL)
+    J_SAFE_ABORT();
+  return J_FORGE_BIDI(J12SAMPROW *, p, count);
+}
+
+J_UNSAFE static INLINE jmemmgr_srow12_view
+jmemmgr_alloc_srow12_view(j_common_ptr cinfo, int pool_id, size_t count,
+                          size_t sample_size)
+{
+  void *J_SINGLE p = alloc_large(cinfo, pool_id, count * sample_size);
+  if (p == NULL)
+    J_SAFE_ABORT();
+  return J_FORGE_BIDI(J12SAMPLE *, p, count);
+}
+
+J_UNSAFE static INLINE jmemmgr_sarray16_view
+jmemmgr_alloc_sarray16_view(j_common_ptr cinfo, int pool_id, size_t count)
+{
+  void *J_SINGLE p = alloc_small(cinfo, pool_id, count * sizeof(J16SAMPROW));
+  if (p == NULL)
+    J_SAFE_ABORT();
+  return J_FORGE_BIDI(J16SAMPROW *, p, count);
+}
+
+J_UNSAFE static INLINE jmemmgr_srow16_view
+jmemmgr_alloc_srow16_view(j_common_ptr cinfo, int pool_id, size_t count,
+                          size_t sample_size)
+{
+  void *J_SINGLE p = alloc_large(cinfo, pool_id, count * sample_size);
+  if (p == NULL)
+    J_SAFE_ABORT();
+  return J_FORGE_BIDI(J16SAMPLE *, p, count);
+}
+
+J_UNSAFE static INLINE jmemmgr_barray_view
+jmemmgr_alloc_barray_view(j_common_ptr cinfo, int pool_id, size_t count)
+{
+  void *J_SINGLE p = alloc_small(cinfo, pool_id, count * sizeof(JBLOCKROW));
+  if (p == NULL)
+    J_SAFE_ABORT();
+  return J_FORGE_BIDI(JBLOCKROW *, p, count);
+}
+
+J_UNSAFE static INLINE jmemmgr_brow_view
+jmemmgr_alloc_brow_view(j_common_ptr cinfo, int pool_id, size_t count)
+{
+  void *J_SINGLE p = alloc_large(cinfo, pool_id, count * sizeof(JBLOCK));
+  if (p == NULL)
+    J_SAFE_ABORT();
+  return J_FORGE_BIDI(JBLOCK *, p, count);
+}
+
+J_UNSAFE static INLINE jvirt_sarray_ptr
+jmemmgr_alloc_virt_sarray(j_common_ptr cinfo, int pool_id)
+{
+  void *J_SINGLE p = alloc_small(cinfo, pool_id, sizeof(struct jvirt_sarray_control));
+  if (p == NULL)
+    J_SAFE_ABORT();
+  return (jvirt_sarray_ptr)J_FORGE_BYTES(void *, p,
+                                        sizeof(struct jvirt_sarray_control));
+}
+
+J_UNSAFE static INLINE jvirt_barray_ptr
+jmemmgr_alloc_virt_barray(j_common_ptr cinfo, int pool_id)
+{
+  void *J_SINGLE p = alloc_small(cinfo, pool_id, sizeof(struct jvirt_barray_control));
+  if (p == NULL)
+    J_SAFE_ABORT();
+  return (jvirt_barray_ptr)J_FORGE_BYTES(void *, p,
+                                        sizeof(struct jvirt_barray_control));
+}
+
+J_UNSAFE static INLINE my_mem_ptr
+jmemmgr_manager_from_void(void *p)
+{
+  if (p == NULL)
+    J_SAFE_ABORT();
+  return (my_mem_ptr)J_FORGE_BYTES(void *, p, sizeof(my_memory_mgr));
+}
+
+/* jzero_far is a libc memset boundary; forge exactly the row byte count. */
+J_UNSAFE static INLINE void
+jmemmgr_zero_bytes(void *J_NULLABLE p, size_t bytes)
+{
+  if (p == NULL)
+    J_SAFE_ABORT();
+#ifdef __SAFE_C__
+  void * __bidi_indexable view;
+#else
+  void *view;
+#endif
+  view = J_FORGE_BYTES(void *, p, bytes);
+  jzero_far(view, bytes);
+}
+
+J_UNSAFE static INLINE JSAMPARRAY
+jmemmgr_sarray_offset(jmemmgr_sarray_view p, size_t offset)
+{
+  return J_FORGE_SINGLE(JSAMPARRAY, p + offset);
+}
+
+J_UNSAFE static INLINE JBLOCKARRAY
+jmemmgr_barray_offset(jmemmgr_barray_view p, size_t offset)
+{
+  return J_FORGE_SINGLE(JBLOCKARRAY, p + offset);
 }
 
 
@@ -436,20 +737,21 @@ alloc_sarray(j_common_ptr cinfo, int pool_id, JDIMENSION samplesperrow,
              JDIMENSION numrows)
 /* Allocate a 2-D sample array */
 {
-  my_mem_ptr mem = (my_mem_ptr)cinfo->mem;
-  JSAMPARRAY result;
-  JSAMPROW workspace;
+  my_mem_ptr mem = jmemmgr_mem(cinfo);
+  jmemmgr_sarray_view result;
+  jmemmgr_srow_view workspace;
   JDIMENSION rowsperchunk, currow, i;
   long ltemp;
-  J12SAMPARRAY result12;
-  J12SAMPROW workspace12;
+  jmemmgr_sarray12_view result12;
+  jmemmgr_srow12_view workspace12;
 #if defined(C_LOSSLESS_SUPPORTED) || defined(D_LOSSLESS_SUPPORTED)
-  J16SAMPARRAY result16;
-  J16SAMPROW workspace16;
+  jmemmgr_sarray16_view result16;
+  jmemmgr_srow16_view workspace16;
 #endif
+  size_t row_count;
   int data_precision = cinfo->is_decompressor ?
-                        ((j_decompress_ptr)cinfo)->data_precision :
-                        ((j_compress_ptr)cinfo)->data_precision;
+                        jmemmgr_decompress(cinfo)->data_precision :
+                        jmemmgr_compress(cinfo)->data_precision;
   size_t sample_size = data_precision > 12 ?
                        sizeof(J16SAMPLE) : (data_precision > 8 ?
                                             sizeof(J12SAMPLE) :
@@ -480,61 +782,65 @@ alloc_sarray(j_common_ptr cinfo, int pool_id, JDIMENSION samplesperrow,
 
   if (data_precision <= 8) {
     /* Get space for row pointers (small object) */
-    result = (JSAMPARRAY)alloc_small(cinfo, pool_id,
-                                     (size_t)(numrows * sizeof(JSAMPROW)));
+    result = jmemmgr_alloc_sarray_view(cinfo, pool_id, (size_t)numrows);
 
     /* Get the rows themselves (large objects) */
     currow = 0;
     while (currow < numrows) {
       rowsperchunk = MIN(rowsperchunk, numrows - currow);
-      workspace = (JSAMPROW)alloc_large(cinfo, pool_id,
-        (size_t)((size_t)rowsperchunk * (size_t)samplesperrow * sample_size));
+      row_count = (size_t)rowsperchunk * (size_t)samplesperrow;
+      workspace = jmemmgr_alloc_srow_view(cinfo, pool_id, row_count,
+                                          sample_size);
       for (i = rowsperchunk; i > 0; i--) {
         result[currow++] = workspace;
         workspace += samplesperrow;
       }
     }
 
-    return result;
+    J_UNSAFE_BEGIN
+    return J_FORGE_SINGLE(JSAMPARRAY, result);
+    J_UNSAFE_END;
   } else if (data_precision <= 12) {
     /* Get space for row pointers (small object) */
-    result12 = (J12SAMPARRAY)alloc_small(cinfo, pool_id,
-                                         (size_t)(numrows *
-                                                  sizeof(J12SAMPROW)));
+    result12 = jmemmgr_alloc_sarray12_view(cinfo, pool_id, (size_t)numrows);
 
     /* Get the rows themselves (large objects) */
     currow = 0;
     while (currow < numrows) {
       rowsperchunk = MIN(rowsperchunk, numrows - currow);
-      workspace12 = (J12SAMPROW)alloc_large(cinfo, pool_id,
-        (size_t)((size_t)rowsperchunk * (size_t)samplesperrow * sample_size));
+      row_count = (size_t)rowsperchunk * (size_t)samplesperrow;
+      workspace12 = jmemmgr_alloc_srow12_view(cinfo, pool_id, row_count,
+                                              sample_size);
       for (i = rowsperchunk; i > 0; i--) {
         result12[currow++] = workspace12;
         workspace12 += samplesperrow;
       }
     }
 
-    return (JSAMPARRAY)result12;
+    J_UNSAFE_BEGIN
+    return J_FORGE_SINGLE(JSAMPARRAY, (void *)result12);
+    J_UNSAFE_END;
   } else {
 #if defined(C_LOSSLESS_SUPPORTED) || defined(D_LOSSLESS_SUPPORTED)
     /* Get space for row pointers (small object) */
-    result16 = (J16SAMPARRAY)alloc_small(cinfo, pool_id,
-                                         (size_t)(numrows *
-                                                  sizeof(J16SAMPROW)));
+    result16 = jmemmgr_alloc_sarray16_view(cinfo, pool_id, (size_t)numrows);
 
     /* Get the rows themselves (large objects) */
     currow = 0;
     while (currow < numrows) {
       rowsperchunk = MIN(rowsperchunk, numrows - currow);
-      workspace16 = (J16SAMPROW)alloc_large(cinfo, pool_id,
-        (size_t)((size_t)rowsperchunk * (size_t)samplesperrow * sample_size));
+      row_count = (size_t)rowsperchunk * (size_t)samplesperrow;
+      workspace16 = jmemmgr_alloc_srow16_view(cinfo, pool_id, row_count,
+                                              sample_size);
       for (i = rowsperchunk; i > 0; i--) {
         result16[currow++] = workspace16;
         workspace16 += samplesperrow;
       }
     }
 
-    return (JSAMPARRAY)result16;
+    J_UNSAFE_BEGIN
+    return J_FORGE_SINGLE(JSAMPARRAY, (void *)result16);
+    J_UNSAFE_END;
 #else
     ERREXIT1(cinfo, JERR_BAD_PRECISION, data_precision);
     return NULL;
@@ -553,11 +859,12 @@ alloc_barray(j_common_ptr cinfo, int pool_id, JDIMENSION blocksperrow,
              JDIMENSION numrows)
 /* Allocate a 2-D coefficient-block array */
 {
-  my_mem_ptr mem = (my_mem_ptr)cinfo->mem;
-  JBLOCKARRAY result;
-  JBLOCKROW workspace;
+  my_mem_ptr mem = jmemmgr_mem(cinfo);
+  jmemmgr_barray_view result;
+  jmemmgr_brow_view workspace;
   JDIMENSION rowsperchunk, currow, i;
   long ltemp;
+  size_t row_count;
 
   /* Make sure each row is properly aligned */
   if (blocksperrow == 0 || (sizeof(JBLOCK) % ALIGN_SIZE) != 0)
@@ -575,23 +882,23 @@ alloc_barray(j_common_ptr cinfo, int pool_id, JDIMENSION blocksperrow,
   mem->last_rowsperchunk = rowsperchunk;
 
   /* Get space for row pointers (small object) */
-  result = (JBLOCKARRAY)alloc_small(cinfo, pool_id,
-                                    (size_t)(numrows * sizeof(JBLOCKROW)));
+  result = jmemmgr_alloc_barray_view(cinfo, pool_id, (size_t)numrows);
 
   /* Get the rows themselves (large objects) */
   currow = 0;
   while (currow < numrows) {
     rowsperchunk = MIN(rowsperchunk, numrows - currow);
-    workspace = (JBLOCKROW)alloc_large(cinfo, pool_id,
-        (size_t)((size_t)rowsperchunk * (size_t)blocksperrow *
-                  sizeof(JBLOCK)));
+    row_count = (size_t)rowsperchunk * (size_t)blocksperrow;
+    workspace = jmemmgr_alloc_brow_view(cinfo, pool_id, row_count);
     for (i = rowsperchunk; i > 0; i--) {
       result[currow++] = workspace;
       workspace += blocksperrow;
     }
   }
 
-  return result;
+  J_UNSAFE_BEGIN
+  return J_FORGE_SINGLE(JBLOCKARRAY, result);
+  J_UNSAFE_END;
 }
 
 
@@ -638,7 +945,7 @@ request_virt_sarray(j_common_ptr cinfo, int pool_id, boolean pre_zero,
                     JDIMENSION maxaccess)
 /* Request a virtual 2-D sample array */
 {
-  my_mem_ptr mem = (my_mem_ptr)cinfo->mem;
+  my_mem_ptr mem = jmemmgr_mem(cinfo);
   jvirt_sarray_ptr result;
 
   /* Only IMAGE-lifetime virtual arrays are currently supported */
@@ -646,8 +953,7 @@ request_virt_sarray(j_common_ptr cinfo, int pool_id, boolean pre_zero,
     ERREXIT1(cinfo, JERR_BAD_POOL_ID, pool_id); /* safety check */
 
   /* get control block */
-  result = (jvirt_sarray_ptr)alloc_small(cinfo, pool_id,
-                                         sizeof(struct jvirt_sarray_control));
+  result = jmemmgr_alloc_virt_sarray(cinfo, pool_id);
 
   result->mem_buffer = NULL;    /* marks array not yet realized */
   result->rows_in_array = numrows;
@@ -668,7 +974,7 @@ request_virt_barray(j_common_ptr cinfo, int pool_id, boolean pre_zero,
                     JDIMENSION maxaccess)
 /* Request a virtual 2-D coefficient-block array */
 {
-  my_mem_ptr mem = (my_mem_ptr)cinfo->mem;
+  my_mem_ptr mem = jmemmgr_mem(cinfo);
   jvirt_barray_ptr result;
 
   /* Only IMAGE-lifetime virtual arrays are currently supported */
@@ -676,8 +982,7 @@ request_virt_barray(j_common_ptr cinfo, int pool_id, boolean pre_zero,
     ERREXIT1(cinfo, JERR_BAD_POOL_ID, pool_id); /* safety check */
 
   /* get control block */
-  result = (jvirt_barray_ptr)alloc_small(cinfo, pool_id,
-                                         sizeof(struct jvirt_barray_control));
+  result = jmemmgr_alloc_virt_barray(cinfo, pool_id);
 
   result->mem_buffer = NULL;    /* marks array not yet realized */
   result->rows_in_array = numrows;
@@ -696,14 +1001,14 @@ METHODDEF(void)
 realize_virt_arrays(j_common_ptr cinfo)
 /* Allocate the in-memory buffers for any unrealized virtual arrays */
 {
-  my_mem_ptr mem = (my_mem_ptr)cinfo->mem;
+  my_mem_ptr mem = jmemmgr_mem(cinfo);
   size_t space_per_minheight, maximum_space, avail_mem;
   size_t minheights, max_minheights;
   jvirt_sarray_ptr sptr;
   jvirt_barray_ptr bptr;
   int data_precision = cinfo->is_decompressor ?
-                        ((j_decompress_ptr)cinfo)->data_precision :
-                        ((j_compress_ptr)cinfo)->data_precision;
+                        jmemmgr_decompress(cinfo)->data_precision :
+                        jmemmgr_compress(cinfo)->data_precision;
   size_t sample_size = data_precision > 12 ?
                        sizeof(J16SAMPLE) : (data_precision > 8 ?
                                             sizeof(J12SAMPLE) :
@@ -819,14 +1124,18 @@ do_sarray_io(j_common_ptr cinfo, jvirt_sarray_ptr ptr, boolean writing)
 /* Do backing store read or write of a virtual sample array */
 {
   long bytesperrow, file_offset, byte_count, rows, thisrow, i;
+  jmemmgr_sarray_view mem_buffer;
+  jmemmgr_sarray12_view mem_buffer12;
+  jmemmgr_sarray16_view mem_buffer16;
   int data_precision = cinfo->is_decompressor ?
-                        ((j_decompress_ptr)cinfo)->data_precision :
-                        ((j_compress_ptr)cinfo)->data_precision;
+                        jmemmgr_decompress(cinfo)->data_precision :
+                        jmemmgr_compress(cinfo)->data_precision;
   size_t sample_size = data_precision > 12 ?
                        sizeof(J16SAMPLE) : (data_precision > 8 ?
                                             sizeof(J12SAMPLE) :
                                             sizeof(JSAMPLE));
 
+  mem_buffer = jmemmgr_sarray_view_from(ptr->mem_buffer, ptr->rows_in_mem);
   bytesperrow = (long)ptr->samplesperrow * (long)sample_size;
   file_offset = ptr->cur_start_row * bytesperrow;
   /* Loop to read or write each allocation chunk in mem_buffer */
@@ -844,14 +1153,15 @@ do_sarray_io(j_common_ptr cinfo, jvirt_sarray_ptr ptr, boolean writing)
     if (data_precision <= 8) {
       if (writing)
         (*ptr->b_s_info.write_backing_store) (cinfo, &ptr->b_s_info,
-                                              (void *)ptr->mem_buffer[i],
+                                              (void *)mem_buffer[i],
                                               file_offset, byte_count);
       else
         (*ptr->b_s_info.read_backing_store) (cinfo, &ptr->b_s_info,
-                                             (void *)ptr->mem_buffer[i],
+                                             (void *)mem_buffer[i],
                                              file_offset, byte_count);
     } else if (data_precision <= 12) {
-      J12SAMPARRAY mem_buffer12 = (J12SAMPARRAY)ptr->mem_buffer;
+      mem_buffer12 = jmemmgr_sarray12_view_from(ptr->mem_buffer,
+                                                ptr->rows_in_mem);
 
       if (writing)
         (*ptr->b_s_info.write_backing_store) (cinfo, &ptr->b_s_info,
@@ -863,7 +1173,8 @@ do_sarray_io(j_common_ptr cinfo, jvirt_sarray_ptr ptr, boolean writing)
                                              file_offset, byte_count);
     } else {
 #if defined(C_LOSSLESS_SUPPORTED) || defined(D_LOSSLESS_SUPPORTED)
-      J16SAMPARRAY mem_buffer16 = (J16SAMPARRAY)ptr->mem_buffer;
+      mem_buffer16 = jmemmgr_sarray16_view_from(ptr->mem_buffer,
+                                                ptr->rows_in_mem);
 
       if (writing)
         (*ptr->b_s_info.write_backing_store) (cinfo, &ptr->b_s_info,
@@ -887,7 +1198,9 @@ do_barray_io(j_common_ptr cinfo, jvirt_barray_ptr ptr, boolean writing)
 /* Do backing store read or write of a virtual coefficient-block array */
 {
   long bytesperrow, file_offset, byte_count, rows, thisrow, i;
+  jmemmgr_barray_view mem_buffer;
 
+  mem_buffer = jmemmgr_barray_view_from(ptr->mem_buffer, ptr->rows_in_mem);
   bytesperrow = (long)ptr->blocksperrow * sizeof(JBLOCK);
   file_offset = ptr->cur_start_row * bytesperrow;
   /* Loop to read or write each allocation chunk in mem_buffer */
@@ -904,11 +1217,11 @@ do_barray_io(j_common_ptr cinfo, jvirt_barray_ptr ptr, boolean writing)
     byte_count = rows * bytesperrow;
     if (writing)
       (*ptr->b_s_info.write_backing_store) (cinfo, &ptr->b_s_info,
-                                            (void *)ptr->mem_buffer[i],
+                                            (void *)mem_buffer[i],
                                             file_offset, byte_count);
     else
       (*ptr->b_s_info.read_backing_store) (cinfo, &ptr->b_s_info,
-                                           (void *)ptr->mem_buffer[i],
+                                           (void *)mem_buffer[i],
                                            file_offset, byte_count);
     file_offset += byte_count;
   }
@@ -924,9 +1237,10 @@ access_virt_sarray(j_common_ptr cinfo, jvirt_sarray_ptr ptr,
 {
   JDIMENSION end_row = start_row + num_rows;
   JDIMENSION undef_row;
+  jmemmgr_sarray_view mem_buffer;
   int data_precision = cinfo->is_decompressor ?
-                        ((j_decompress_ptr)cinfo)->data_precision :
-                        ((j_compress_ptr)cinfo)->data_precision;
+                        jmemmgr_decompress(cinfo)->data_precision :
+                        jmemmgr_compress(cinfo)->data_precision;
   size_t sample_size = data_precision > 12 ?
                        sizeof(J16SAMPLE) : (data_precision > 8 ?
                                             sizeof(J12SAMPLE) :
@@ -936,6 +1250,9 @@ access_virt_sarray(j_common_ptr cinfo, jvirt_sarray_ptr ptr,
   if (end_row > ptr->rows_in_array || num_rows > ptr->maxaccess ||
       ptr->mem_buffer == NULL)
     ERREXIT(cinfo, JERR_BAD_VIRTUAL_ACCESS);
+  if (ptr->mem_buffer == NULL)
+    J_SAFE_ABORT();
+  mem_buffer = jmemmgr_sarray_view_from(ptr->mem_buffer, ptr->rows_in_mem);
 
   /* Make the desired part of the virtual array accessible */
   if (start_row < ptr->cur_start_row ||
@@ -990,7 +1307,7 @@ access_virt_sarray(j_common_ptr cinfo, jvirt_sarray_ptr ptr,
       undef_row -= ptr->cur_start_row; /* make indexes relative to buffer */
       end_row -= ptr->cur_start_row;
       while (undef_row < end_row) {
-        jzero_far((void *)ptr->mem_buffer[undef_row], bytesperrow);
+        jmemmgr_zero_bytes((void *)mem_buffer[undef_row], bytesperrow);
         undef_row++;
       }
     } else {
@@ -1002,7 +1319,7 @@ access_virt_sarray(j_common_ptr cinfo, jvirt_sarray_ptr ptr,
   if (writable)
     ptr->dirty = TRUE;
   /* Return address of proper part of the buffer */
-  return ptr->mem_buffer + (start_row - ptr->cur_start_row);
+  return jmemmgr_sarray_offset(mem_buffer, start_row - ptr->cur_start_row);
 }
 
 
@@ -1015,11 +1332,15 @@ access_virt_barray(j_common_ptr cinfo, jvirt_barray_ptr ptr,
 {
   JDIMENSION end_row = start_row + num_rows;
   JDIMENSION undef_row;
+  jmemmgr_barray_view mem_buffer;
 
   /* debugging check */
   if (end_row > ptr->rows_in_array || num_rows > ptr->maxaccess ||
       ptr->mem_buffer == NULL)
     ERREXIT(cinfo, JERR_BAD_VIRTUAL_ACCESS);
+  if (ptr->mem_buffer == NULL)
+    J_SAFE_ABORT();
+  mem_buffer = jmemmgr_barray_view_from(ptr->mem_buffer, ptr->rows_in_mem);
 
   /* Make the desired part of the virtual array accessible */
   if (start_row < ptr->cur_start_row ||
@@ -1074,7 +1395,7 @@ access_virt_barray(j_common_ptr cinfo, jvirt_barray_ptr ptr,
       undef_row -= ptr->cur_start_row; /* make indexes relative to buffer */
       end_row -= ptr->cur_start_row;
       while (undef_row < end_row) {
-        jzero_far((void *)ptr->mem_buffer[undef_row], bytesperrow);
+        jmemmgr_zero_bytes((void *)mem_buffer[undef_row], bytesperrow);
         undef_row++;
       }
     } else {
@@ -1086,7 +1407,7 @@ access_virt_barray(j_common_ptr cinfo, jvirt_barray_ptr ptr,
   if (writable)
     ptr->dirty = TRUE;
   /* Return address of proper part of the buffer */
-  return ptr->mem_buffer + (start_row - ptr->cur_start_row);
+  return jmemmgr_barray_offset(mem_buffer, start_row - ptr->cur_start_row);
 }
 
 
@@ -1097,13 +1418,16 @@ access_virt_barray(j_common_ptr cinfo, jvirt_barray_ptr ptr,
 METHODDEF(void)
 free_pool(j_common_ptr cinfo, int pool_id)
 {
-  my_mem_ptr mem = (my_mem_ptr)cinfo->mem;
+  my_mem_ptr mem = jmemmgr_mem(cinfo);
   small_pool_ptr shdr_ptr;
   large_pool_ptr lhdr_ptr;
   size_t space_freed;
 
   if (pool_id < 0 || pool_id >= JPOOL_NUMPOOLS)
-    ERREXIT1(cinfo, JERR_BAD_POOL_ID, pool_id); /* safety check */
+    {
+      ERREXIT1(cinfo, JERR_BAD_POOL_ID, pool_id); /* safety check */
+      J_SAFE_ABORT();
+    }
 
 #ifdef MEM_STATS
   if (cinfo->err->trace_level > 1)
@@ -1140,7 +1464,7 @@ free_pool(j_common_ptr cinfo, int pool_id)
     space_freed = lhdr_ptr->bytes_used +
                   lhdr_ptr->bytes_left +
                   sizeof(large_pool_hdr) + ALIGN_SIZE - 1;
-    jpeg_free_large(cinfo, (void *)lhdr_ptr, space_freed);
+    jmemmgr_free_large_pool(cinfo, lhdr_ptr, space_freed);
     mem->total_space_allocated -= space_freed;
     lhdr_ptr = next_lhdr_ptr;
   }
@@ -1153,7 +1477,7 @@ free_pool(j_common_ptr cinfo, int pool_id)
     small_pool_ptr next_shdr_ptr = shdr_ptr->next;
     space_freed = shdr_ptr->bytes_used + shdr_ptr->bytes_left +
                   sizeof(small_pool_hdr) + ALIGN_SIZE - 1;
-    jpeg_free_small(cinfo, (void *)shdr_ptr, space_freed);
+    jmemmgr_free_small_pool(cinfo, shdr_ptr, space_freed);
     mem->total_space_allocated -= space_freed;
     shdr_ptr = next_shdr_ptr;
   }
@@ -1168,6 +1492,7 @@ free_pool(j_common_ptr cinfo, int pool_id)
 METHODDEF(void)
 self_destruct(j_common_ptr cinfo)
 {
+  my_mem_ptr mem = jmemmgr_mem(cinfo);
   int pool;
 
   /* Close all backing store, release all memory.
@@ -1179,10 +1504,61 @@ self_destruct(j_common_ptr cinfo)
   }
 
   /* Release the memory manager control block too. */
-  jpeg_free_small(cinfo, (void *)cinfo->mem, sizeof(my_memory_mgr));
+  jmemmgr_free_manager(cinfo, mem);
   cinfo->mem = NULL;            /* ensures I will be called only once */
 
   jpeg_mem_term(cinfo);         /* system-dependent cleanup */
+}
+
+
+/* Parse the same decimal prefix and suffix as sscanf("%ld%c") without
+ * passing a local buffer and several output pointers to a variadic libc
+ * function.  The pointer walk is bounded by the terminating NUL. */
+static INLINE int
+jmemmgr_scan_memenv(char *J_COUNTED_BY(30) text,
+                    long *J_NOESCAPE value, char *J_NOESCAPE suffix)
+{
+  jmemmgr_byte_view p;
+  unsigned long magnitude = 0;
+  unsigned long limit;
+  int negative = 0;
+  int overflow = 0;
+
+  /* parseenv is a 30-byte local array with a NUL written by GETENV_S. */
+  J_UNSAFE_BEGIN
+  p = J_FORGE_BYTES(char *, text, 30);
+  J_UNSAFE_END;
+
+  while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' ||
+         *p == '\f' || *p == '\v')
+    p++;
+  if (*p == '+' || *p == '-') {
+    negative = (*p == '-');
+    p++;
+  }
+  if (*p < '0' || *p > '9')
+    return 0;
+  limit = negative ? (unsigned long)LONG_MAX + 1UL : (unsigned long)LONG_MAX;
+  while (*p >= '0' && *p <= '9')
+  {
+    unsigned int digit = (unsigned int)(*p - '0');
+    if (magnitude > (limit - digit) / 10UL)
+      overflow = 1;
+    else if (!overflow)
+      magnitude = magnitude * 10UL + digit;
+    p++;
+  }
+  if (overflow)
+    *value = negative ? LONG_MIN : LONG_MAX;
+  else if (negative && magnitude == (unsigned long)LONG_MAX + 1UL)
+    *value = LONG_MIN;
+  else if (negative)
+    *value = -(long)magnitude;
+  else
+    *value = (long)magnitude;
+  if (*p != '\0')
+    *suffix = *p;
+  return 1;
 }
 
 
@@ -1223,11 +1599,14 @@ jinit_memory_mgr(j_common_ptr cinfo)
   max_to_use = jpeg_mem_init(cinfo); /* system-dependent initialization */
 
   /* Attempt to allocate memory manager's control block */
-  mem = (my_mem_ptr)jpeg_get_small(cinfo, sizeof(my_memory_mgr));
-
-  if (mem == NULL) {
-    jpeg_mem_term(cinfo);       /* system-dependent cleanup */
-    ERREXIT1(cinfo, JERR_OUT_OF_MEMORY, 0);
+  {
+    void *J_SINGLE allocation = jpeg_get_small(cinfo, sizeof(my_memory_mgr));
+    if (allocation == NULL) {
+      jpeg_mem_term(cinfo);     /* system-dependent cleanup */
+      ERREXIT1(cinfo, JERR_OUT_OF_MEMORY, 0);
+      J_SAFE_ABORT();
+    }
+    mem = jmemmgr_manager_from_void(allocation);
   }
 
   /* OK, fill in the method pointers */
@@ -1270,14 +1649,16 @@ jinit_memory_mgr(j_common_ptr cinfo)
 #ifndef NO_GETENV
   {
     char memenv[30] = { 0 };
+    char parseenv[30] = { 0 };
 
     if (!GETENV_S(memenv, 30, "JPEGMEM") && strlen(memenv) > 0) {
       char ch = 'x';
+      memcpy(parseenv, memenv, sizeof(parseenv));
 
 #ifdef _MSC_VER
-      if (sscanf_s(memenv, "%ld%c", &max_to_use, &ch, 1) > 0) {
+      if (jmemmgr_scan_memenv(parseenv, &max_to_use, &ch) > 0) {
 #else
-      if (sscanf(memenv, "%ld%c", &max_to_use, &ch) > 0) {
+      if (jmemmgr_scan_memenv(parseenv, &max_to_use, &ch) > 0) {
 #endif
         if (ch == 'm' || ch == 'M')
           max_to_use *= 1000L;

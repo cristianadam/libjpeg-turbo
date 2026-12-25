@@ -18,6 +18,7 @@
  * applications using the library shouldn't need to include this file.
  */
 
+#include "jsafe-c.h"
 
 /* Representation of a spatial difference value.
  * This should be a signed value of at least 16 bits; int is usually OK.
@@ -25,9 +26,9 @@
 
 typedef int JDIFF;
 
-typedef JDIFF FAR *JDIFFROW;    /* pointer to one row of difference values */
-typedef JDIFFROW *JDIFFARRAY;   /* ptr to some rows (a 2-D diff array) */
-typedef JDIFFARRAY *JDIFFIMAGE; /* a 3-D diff array: top index is color */
+typedef JDIFF FAR *J_UNSAFE_INDEXABLE JDIFFROW;    /* pointer to one row of difference values */
+typedef JDIFFROW *J_UNSAFE_INDEXABLE JDIFFARRAY;   /* ptr to some rows (a 2-D diff array) */
+typedef JDIFFARRAY *J_UNSAFE_INDEXABLE JDIFFIMAGE; /* a 3-D diff array: top index is color */
 
 
 /* Declarations for both compression & decompression */
@@ -279,7 +280,7 @@ struct jpeg_decomp_master {
   JDIMENSION last_good_iMCU_row;
 
   /* Tail of list of saved markers */
-  jpeg_saved_marker_ptr marker_list_end;
+  jpeg_saved_marker_ptr J_NULLABLE marker_list_end;
 
   /* SIMD-specific variables */
   unsigned int simd_support;
@@ -348,7 +349,7 @@ struct jpeg_d_coef_controller {
 
   /* Lossy mode */
   /* Pointer to array of coefficient virtual arrays, or NULL if none */
-  jvirt_barray_ptr *coef_arrays;
+  jvirt_barray_ptr *J_NULLABLE coef_arrays;
 };
 
 /* Decompression postprocessing (color quantization buffer control) */

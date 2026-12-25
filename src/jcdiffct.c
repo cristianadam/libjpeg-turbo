@@ -24,6 +24,116 @@
 
 #ifdef C_LOSSLESS_SUPPORTED
 
+#ifdef __SAFE_C__
+typedef _JSAMPROW * __bidi_indexable jcdiffct_array_view;
+typedef _JSAMPLE * __bidi_indexable jcdiffct_row_view;
+typedef _JSAMPARRAY * __bidi_indexable jcdiffct_image_view;
+typedef JDIFFROW * __bidi_indexable jcdiffct_diffarray_view;
+typedef JDIFFARRAY * __bidi_indexable jcdiffct_diffimage_view;
+typedef JDIFF * __bidi_indexable jcdiffct_diffrow_view;
+typedef jpeg_component_info * __bidi_indexable jcdiffct_component_view;
+#else
+typedef _JSAMPROW *jcdiffct_array_view;
+typedef _JSAMPLE *jcdiffct_row_view;
+typedef _JSAMPARRAY *jcdiffct_image_view;
+typedef JDIFFROW *jcdiffct_diffarray_view;
+typedef JDIFFARRAY *jcdiffct_diffimage_view;
+typedef JDIFF *jcdiffct_diffrow_view;
+typedef jpeg_component_info *jcdiffct_component_view;
+#endif
+
+/* The common record is the ABI prefix of jpeg_compress_struct. */
+J_UNSAFE static INLINE j_common_ptr
+jcdiffct_common(j_compress_ptr cinfo)
+{
+  return (j_common_ptr)cinfo;
+}
+
+/* Allocator results are row-pointer arrays; their sample precision is the
+ * wrapper's precision, while the pointer array itself has pointer size. */
+J_UNSAFE static INLINE _JSAMPARRAY
+jcdiffct_sarray_from_void(JSAMPARRAY p, size_t count)
+{
+#ifdef __SAFE_C__
+  void * __bidi_indexable view;
+#else
+  void *view;
+#endif
+  view = J_FORGE_BYTES(void *, (void *)p, count * sizeof(_JSAMPROW));
+  return (_JSAMPARRAY)view;
+}
+
+J_UNSAFE static INLINE JDIFFARRAY
+jcdiffct_darray_from_void(JSAMPARRAY p, size_t count)
+{
+#ifdef __SAFE_C__
+  void * __bidi_indexable view;
+#else
+  void *view;
+#endif
+  view = J_FORGE_BYTES(void *, (void *)p, count * sizeof(JDIFFROW));
+  return (JDIFFARRAY)view;
+}
+
+/* Forge API-owned row arrays and rows at their actual extents. */
+J_UNSAFE static INLINE jcdiffct_array_view
+jcdiffct_rows(_JSAMPARRAY p, size_t count)
+{
+  return J_FORGE_BIDI(_JSAMPROW *, p, count);
+}
+
+J_UNSAFE static INLINE jcdiffct_row_view
+jcdiffct_row(_JSAMPROW p, size_t count)
+{
+  return J_FORGE_BIDI(_JSAMPLE *, p, count);
+}
+
+J_UNSAFE static INLINE jcdiffct_diffarray_view
+jcdiffct_diff_rows(JDIFFARRAY p, size_t count)
+{
+  return J_FORGE_BIDI(JDIFFROW *, p, count);
+}
+
+J_UNSAFE static INLINE jcdiffct_diffimage_view
+jcdiffct_diff_image(JDIFFIMAGE p, size_t count)
+{
+  return J_FORGE_BIDI(JDIFFARRAY *, p, count);
+}
+
+J_UNSAFE static INLINE jcdiffct_diffrow_view
+jcdiffct_diff_row(JDIFFROW p, size_t count)
+{
+  return J_FORGE_BIDI(JDIFF *, p, count);
+}
+
+/* JDIFFROW is an unsafe-indexable API type; forge its actual row extent
+ * before using a bounded memory operation. */
+J_UNSAFE static INLINE void
+jcdiffct_zero_diff(JDIFFROW p, size_t count)
+{
+  jcdiffct_diffrow_view row = jcdiffct_diff_row(p, count);
+  memset(row, 0, count * sizeof(JDIFF));
+}
+
+#undef ALLOC_DARRAY
+#define ALLOC_DARRAY(pool_id, diffsperrow, numrows) \
+  jcdiffct_darray_from_void \
+    ((*cinfo->mem->alloc_sarray) \
+     (jcdiffct_common(cinfo), pool_id, \
+      (diffsperrow) * sizeof(JDIFF) / sizeof(_JSAMPLE), numrows), \
+     (size_t)(numrows))
+
+#undef ERREXIT
+#define ERREXIT(cinfo, code) \
+  ((cinfo)->err->msg_code = (code), \
+   (*(cinfo)->err->error_exit) (jcdiffct_common(cinfo)))
+#undef ERREXIT1
+#define ERREXIT1(cinfo, code, p1) \
+  ((cinfo)->err->msg_code = (code), \
+   (cinfo)->err->msg_parm.i[0] = (p1), \
+   (*(cinfo)->err->error_exit) (jcdiffct_common(cinfo)))
+
+
 /* We use a full-image sample buffer when doing Huffman optimization,
  * and also for writing multiple-scan JPEG files.  In all cases, the
  * full-image buffer is filled during the first pass, and the scaling,
@@ -53,10 +163,29 @@ typedef struct {
   JDIFFARRAY diff_buf[MAX_COMPONENTS];  /* iMCU row of differences */
 
   /* In multi-pass modes, we need a virtual sample array for each component. */
-  jvirt_sarray_ptr whole_image[MAX_COMPONENTS];
+  struct jvirt_sarray_control *J_NULLABLE whole_image[MAX_COMPONENTS];
 } my_diff_controller;
 
 typedef my_diff_controller *my_diff_ptr;
+
+/* Private/public coefficient and lossless records share ABI prefixes. */
+J_UNSAFE static INLINE my_diff_ptr
+jcdiffct_diff(struct jpeg_c_coef_controller *p)
+{
+  return (my_diff_ptr)p;
+}
+
+J_UNSAFE static INLINE my_diff_ptr
+jcdiffct_diff_from_void(void *p)
+{
+  return (my_diff_ptr)p;
+}
+
+J_UNSAFE static INLINE lossless_comp_ptr
+jcdiffct_lossless(struct jpeg_forward_dct *p)
+{
+  return (lossless_comp_ptr)p;
+}
 
 
 /* Forward declarations */
@@ -73,7 +202,8 @@ LOCAL(void)
 start_iMCU_row(j_compress_ptr cinfo)
 /* Reset within-iMCU-row counters for a new row */
 {
-  my_diff_ptr diff = (my_diff_ptr)cinfo->coef;
+  my_diff_ptr diff = jcdiffct_diff(cinfo->coef);
+  jpeg_component_info *J_NULLABLE comp = cinfo->cur_comp_info[0];
 
   /* In an interleaved scan, an MCU row is the same as an iMCU row.
    * In a noninterleaved scan, an iMCU row has v_samp_factor MCU rows.
@@ -82,10 +212,12 @@ start_iMCU_row(j_compress_ptr cinfo)
   if (cinfo->comps_in_scan > 1) {
     diff->MCU_rows_per_iMCU_row = 1;
   } else {
+    if (comp == NULL)
+      J_SAFE_ABORT();
     if (diff->iMCU_row_num < (cinfo->total_iMCU_rows-1))
-      diff->MCU_rows_per_iMCU_row = cinfo->cur_comp_info[0]->v_samp_factor;
+      diff->MCU_rows_per_iMCU_row = comp->v_samp_factor;
     else
-      diff->MCU_rows_per_iMCU_row = cinfo->cur_comp_info[0]->last_row_height;
+      diff->MCU_rows_per_iMCU_row = comp->last_row_height;
   }
 
   diff->mcu_ctr = 0;
@@ -100,7 +232,7 @@ start_iMCU_row(j_compress_ptr cinfo)
 METHODDEF(void)
 start_pass_diff(j_compress_ptr cinfo, J_BUF_MODE pass_mode)
 {
-  my_diff_ptr diff = (my_diff_ptr)cinfo->coef;
+  my_diff_ptr diff = jcdiffct_diff(cinfo->coef);
 
   /* Because it is hitching a ride on the jpeg_forward_dct struct,
    * start_pass_lossless() will be called at the start of the initial pass.
@@ -156,13 +288,28 @@ start_pass_diff(j_compress_ptr cinfo, J_BUF_MODE pass_mode)
 METHODDEF(boolean)
 compress_data(j_compress_ptr cinfo, _JSAMPIMAGE input_buf)
 {
-  my_diff_ptr diff = (my_diff_ptr)cinfo->coef;
-  lossless_comp_ptr losslessc = (lossless_comp_ptr)cinfo->fdct;
+  my_diff_ptr diff = jcdiffct_diff(cinfo->coef);
+  lossless_comp_ptr losslessc = jcdiffct_lossless(cinfo->fdct);
   JDIMENSION MCU_col_num;       /* index of current MCU within row */
   JDIMENSION MCU_count;         /* number of MCUs encoded */
   JDIMENSION last_iMCU_row = cinfo->total_iMCU_rows - 1;
   int ci, compi, yoffset, samp_row, samp_rows, samps_across;
   jpeg_component_info *compptr;
+  jcdiffct_image_view input;
+  jcdiffct_array_view input_rows;
+  jcdiffct_row_view input_row, cur_row, prev_row;
+  jcdiffct_diffarray_view diff_rows;
+  jcdiffct_diffimage_view diff_image;
+  JDIFFROW diff_row;
+
+  if (input_buf == NULL)
+    J_SAFE_ABORT();
+  J_UNSAFE_BEGIN
+  input = J_FORGE_BIDI(_JSAMPARRAY *, input_buf,
+                       (size_t)cinfo->num_components);
+  diff_image = J_FORGE_BIDI(JDIFFARRAY *, diff->diff_buf,
+                            (size_t)cinfo->num_components);
+  J_UNSAFE_END;
 
   /* Loop to write as much as one whole iMCU row */
   for (yoffset = diff->MCU_vert_offset; yoffset < diff->MCU_rows_per_iMCU_row;
@@ -178,7 +325,11 @@ compress_data(j_compress_ptr cinfo, _JSAMPIMAGE input_buf)
     if (MCU_col_num == 0) {
       for (ci = 0; ci < cinfo->comps_in_scan; ci++) {
         compptr = cinfo->cur_comp_info[ci];
+        if (compptr == NULL)
+          J_SAFE_ABORT();
         compi = compptr->component_index;
+        diff_rows = jcdiffct_diff_rows(diff->diff_buf[compi],
+                                       (size_t)compptr->v_samp_factor);
         if (diff->iMCU_row_num < last_iMCU_row)
           samp_rows = compptr->v_samp_factor;
         else {
@@ -192,21 +343,24 @@ compress_data(j_compress_ptr cinfo, _JSAMPIMAGE input_buf)
              */
             for (samp_row = samp_rows; samp_row < compptr->v_samp_factor;
                  samp_row++)
-              memset(diff->diff_buf[compi][samp_row], 0,
-                     jround_up((long)compptr->width_in_blocks,
-                               (long)compptr->h_samp_factor) * sizeof(JDIFF));
+              jcdiffct_zero_diff(diff_rows[samp_row],
+                (size_t)jround_up((long)compptr->width_in_blocks,
+                                  (long)compptr->h_samp_factor));
           }
         }
         samps_across = compptr->width_in_blocks;
+        input_rows = jcdiffct_rows(input[compi], (size_t)samp_rows);
 
         for (samp_row = 0; samp_row < samp_rows; samp_row++) {
+          input_row = jcdiffct_row(input_rows[samp_row], (size_t)samps_across);
+          cur_row = jcdiffct_row(diff->cur_row[compi], (size_t)samps_across);
+          prev_row = jcdiffct_row(diff->prev_row[compi], (size_t)samps_across);
+          diff_row = diff_rows[samp_row];
           (*losslessc->scaler_scale) (cinfo,
-                                      input_buf[compi][samp_row],
-                                      diff->cur_row[compi],
+                                      input_row, cur_row,
                                       samps_across);
           (*losslessc->predict_difference[compi])
-            (cinfo, compi, diff->cur_row[compi], diff->prev_row[compi],
-             diff->diff_buf[compi][samp_row], samps_across);
+            (cinfo, compi, cur_row, prev_row, diff_row, samps_across);
           SWAP_ROWS(diff->cur_row[compi], diff->prev_row[compi]);
         }
       }
@@ -214,7 +368,7 @@ compress_data(j_compress_ptr cinfo, _JSAMPIMAGE input_buf)
     /* Try to write the MCU row (or remaining portion of suspended MCU row). */
     MCU_count =
       (*cinfo->entropy->encode_mcus) (cinfo,
-                                      diff->diff_buf, yoffset, MCU_col_num,
+                                      diff_image, yoffset, MCU_col_num,
                                       cinfo->MCUs_per_row - MCU_col_num);
     if (MCU_count != cinfo->MCUs_per_row - MCU_col_num) {
       /* Suspension forced; update state counters and exit */
@@ -255,20 +409,35 @@ compress_data(j_compress_ptr cinfo, _JSAMPIMAGE input_buf)
 METHODDEF(boolean)
 compress_first_pass(j_compress_ptr cinfo, _JSAMPIMAGE input_buf)
 {
-  my_diff_ptr diff = (my_diff_ptr)cinfo->coef;
+  my_diff_ptr diff = jcdiffct_diff(cinfo->coef);
   JDIMENSION last_iMCU_row = cinfo->total_iMCU_rows - 1;
   JDIMENSION samps_across;
   int ci, samp_row, samp_rows;
-  _JSAMPARRAY buffer;
+  jcdiffct_array_view buffer, input_rows;
+  jcdiffct_row_view dst_row, src_row;
+  jcdiffct_image_view input;
+  jcdiffct_component_view components;
   jpeg_component_info *compptr;
+  JSAMPARRAY accessed;
 
-  for (ci = 0, compptr = cinfo->comp_info; ci < cinfo->num_components;
-       ci++, compptr++) {
+  if (cinfo->mem == NULL || cinfo->comp_info == NULL || input_buf == NULL)
+    J_SAFE_ABORT();
+  J_UNSAFE_BEGIN
+  input = J_FORGE_BIDI(_JSAMPARRAY *, input_buf,
+                       (size_t)cinfo->num_components);
+  components = J_FORGE_BIDI(jpeg_component_info *, cinfo->comp_info,
+                            (size_t)cinfo->num_components);
+  J_UNSAFE_END;
+  for (ci = 0; ci < cinfo->num_components; ci++) {
+    compptr = &components[ci];
     /* Align the virtual buffer for this component. */
-    buffer = (_JSAMPARRAY)(*cinfo->mem->access_virt_sarray)
-      ((j_common_ptr)cinfo, diff->whole_image[ci],
+    accessed = (*cinfo->mem->access_virt_sarray)
+      (jcdiffct_common(cinfo), diff->whole_image[ci],
        diff->iMCU_row_num * compptr->v_samp_factor,
        (JDIMENSION)compptr->v_samp_factor, TRUE);
+    buffer = jcdiffct_rows
+      (jcdiffct_sarray_from_void(accessed, (size_t)compptr->v_samp_factor),
+       (size_t)compptr->v_samp_factor);
 
     /* Count non-dummy sample rows in this iMCU row. */
     if (diff->iMCU_row_num < last_iMCU_row)
@@ -284,8 +453,11 @@ compress_first_pass(j_compress_ptr cinfo, _JSAMPIMAGE input_buf)
      * non-dummy rows in this iMCU row.  Each call on these functions
      * processes a complete row of samples.
      */
+    input_rows = jcdiffct_rows(input[ci], (size_t)samp_rows);
     for (samp_row = 0; samp_row < samp_rows; samp_row++) {
-      memcpy(buffer[samp_row], input_buf[ci][samp_row],
+      dst_row = jcdiffct_row(buffer[samp_row], (size_t)samps_across);
+      src_row = jcdiffct_row(input_rows[samp_row], (size_t)samps_across);
+      memcpy(dst_row, src_row,
              samps_across * sizeof(_JSAMPLE));
     }
   }
@@ -311,10 +483,16 @@ compress_first_pass(j_compress_ptr cinfo, _JSAMPIMAGE input_buf)
 METHODDEF(boolean)
 compress_output(j_compress_ptr cinfo, _JSAMPIMAGE input_buf)
 {
-  my_diff_ptr diff = (my_diff_ptr)cinfo->coef;
+  my_diff_ptr diff = jcdiffct_diff(cinfo->coef);
   int ci, compi;
   _JSAMPARRAY buffer[MAX_COMPONENTS];
+  jcdiffct_image_view buffer_view;
   jpeg_component_info *compptr;
+  JSAMPARRAY accessed;
+
+  (void)input_buf;
+  if (cinfo->mem == NULL)
+    J_SAFE_ABORT();
 
   /* Align the virtual buffers for the components used in this scan.
    * NB: during first pass, this is safe only because the buffers will
@@ -322,14 +500,22 @@ compress_output(j_compress_ptr cinfo, _JSAMPIMAGE input_buf)
    */
   for (ci = 0; ci < cinfo->comps_in_scan; ci++) {
     compptr = cinfo->cur_comp_info[ci];
+    if (compptr == NULL)
+      J_SAFE_ABORT();
     compi = compptr->component_index;
-    buffer[compi] = (_JSAMPARRAY)(*cinfo->mem->access_virt_sarray)
-      ((j_common_ptr)cinfo, diff->whole_image[compi],
+    accessed = (*cinfo->mem->access_virt_sarray)
+      (jcdiffct_common(cinfo), diff->whole_image[compi],
        diff->iMCU_row_num * compptr->v_samp_factor,
        (JDIMENSION)compptr->v_samp_factor, FALSE);
+    buffer[compi] = jcdiffct_sarray_from_void
+      (accessed, (size_t)compptr->v_samp_factor);
   }
 
-  return compress_data(cinfo, buffer);
+  J_UNSAFE_BEGIN
+  buffer_view = J_FORGE_BIDI(_JSAMPARRAY *, buffer,
+                             (size_t)cinfo->num_components);
+  J_UNSAFE_END;
+  return compress_data(cinfo, buffer_view);
 }
 
 #endif /* FULL_SAMP_BUFFER_SUPPORTED */
@@ -345,6 +531,10 @@ _jinit_c_diff_controller(j_compress_ptr cinfo, boolean need_full_buffer)
   my_diff_ptr diff;
   int ci, row;
   jpeg_component_info *compptr;
+  jcdiffct_component_view components;
+  jcdiffct_array_view rows;
+  jcdiffct_diffarray_view diff_rows;
+  _JSAMPARRAY sarray;
 
 #if BITS_IN_JSAMPLE == 8
   if (cinfo->data_precision > BITS_IN_JSAMPLE || cinfo->data_precision < 2)
@@ -354,30 +544,40 @@ _jinit_c_diff_controller(j_compress_ptr cinfo, boolean need_full_buffer)
 #endif
     ERREXIT1(cinfo, JERR_BAD_PRECISION, cinfo->data_precision);
 
-  diff = (my_diff_ptr)
-    (*cinfo->mem->alloc_small) ((j_common_ptr)cinfo, JPOOL_IMAGE,
-                                sizeof(my_diff_controller));
-  cinfo->coef = (struct jpeg_c_coef_controller *)diff;
+  if (cinfo->mem == NULL || cinfo->comp_info == NULL)
+    J_SAFE_ABORT();
+  diff = jcdiffct_diff_from_void
+    ((*cinfo->mem->alloc_small) (jcdiffct_common(cinfo), JPOOL_IMAGE,
+                                 sizeof(my_diff_controller)));
+  cinfo->coef = &diff->pub;
   diff->pub.start_pass = start_pass_diff;
+  J_UNSAFE_BEGIN
+  components = J_FORGE_BIDI(jpeg_component_info *, cinfo->comp_info,
+                            (size_t)cinfo->num_components);
+  J_UNSAFE_END;
 
   /* Create the prediction row buffers. */
-  for (ci = 0, compptr = cinfo->comp_info; ci < cinfo->num_components;
-       ci++, compptr++) {
-    diff->cur_row[ci] = *(_JSAMPARRAY)(*cinfo->mem->alloc_sarray)
-      ((j_common_ptr)cinfo, JPOOL_IMAGE,
-       (JDIMENSION)jround_up((long)compptr->width_in_blocks,
-                             (long)compptr->h_samp_factor),
-       (JDIMENSION)1);
-    diff->prev_row[ci] = *(_JSAMPARRAY)(*cinfo->mem->alloc_sarray)
-      ((j_common_ptr)cinfo, JPOOL_IMAGE,
-       (JDIMENSION)jround_up((long)compptr->width_in_blocks,
-                             (long)compptr->h_samp_factor),
-       (JDIMENSION)1);
+  for (ci = 0; ci < cinfo->num_components; ci++) {
+    compptr = &components[ci];
+    sarray = jcdiffct_sarray_from_void
+      ((*cinfo->mem->alloc_sarray)
+       (jcdiffct_common(cinfo), JPOOL_IMAGE,
+        (JDIMENSION)jround_up((long)compptr->width_in_blocks,
+                              (long)compptr->h_samp_factor), (JDIMENSION)1), 1);
+    rows = jcdiffct_rows(sarray, 1);
+    diff->cur_row[ci] = rows[0];
+    sarray = jcdiffct_sarray_from_void
+      ((*cinfo->mem->alloc_sarray)
+       (jcdiffct_common(cinfo), JPOOL_IMAGE,
+        (JDIMENSION)jround_up((long)compptr->width_in_blocks,
+                              (long)compptr->h_samp_factor), (JDIMENSION)1), 1);
+    rows = jcdiffct_rows(sarray, 1);
+    diff->prev_row[ci] = rows[0];
   }
 
   /* Create the difference buffer. */
-  for (ci = 0, compptr = cinfo->comp_info; ci < cinfo->num_components;
-       ci++, compptr++) {
+  for (ci = 0; ci < cinfo->num_components; ci++) {
+    compptr = &components[ci];
     diff->diff_buf[ci] =
       ALLOC_DARRAY(JPOOL_IMAGE,
                    (JDIMENSION)jround_up((long)compptr->width_in_blocks,
@@ -388,10 +588,12 @@ _jinit_c_diff_controller(j_compress_ptr cinfo, boolean need_full_buffer)
      * any dummy differences at the right edge as zeros, which will encode
      * to the smallest amount of data.
      */
+    diff_rows = jcdiffct_diff_rows(diff->diff_buf[ci],
+                                   (size_t)compptr->v_samp_factor);
     for (row = 0; row < compptr->v_samp_factor; row++)
-      memset(diff->diff_buf[ci][row], 0,
-             jround_up((long)compptr->width_in_blocks,
-                       (long)compptr->h_samp_factor) * sizeof(JDIFF));
+      jcdiffct_zero_diff(diff_rows[row],
+        (size_t)jround_up((long)compptr->width_in_blocks,
+                          (long)compptr->h_samp_factor));
   }
 
   /* Create the sample buffer. */
@@ -399,10 +601,10 @@ _jinit_c_diff_controller(j_compress_ptr cinfo, boolean need_full_buffer)
 #ifdef FULL_SAMP_BUFFER_SUPPORTED
     /* Allocate a full-image virtual array for each component, */
     /* padded to a multiple of samp_factor differences in each direction. */
-    for (ci = 0, compptr = cinfo->comp_info; ci < cinfo->num_components;
-         ci++, compptr++) {
+    for (ci = 0; ci < cinfo->num_components; ci++) {
+      compptr = &components[ci];
       diff->whole_image[ci] = (*cinfo->mem->request_virt_sarray)
-        ((j_common_ptr)cinfo, JPOOL_IMAGE, FALSE,
+        (jcdiffct_common(cinfo), JPOOL_IMAGE, FALSE,
          (JDIMENSION)jround_up((long)compptr->width_in_blocks,
                                (long)compptr->h_samp_factor),
          (JDIMENSION)jround_up((long)compptr->height_in_blocks,
@@ -412,8 +614,9 @@ _jinit_c_diff_controller(j_compress_ptr cinfo, boolean need_full_buffer)
 #else
     ERREXIT(cinfo, JERR_BAD_BUFFER_MODE);
 #endif
-  } else
+  } else {
     diff->whole_image[0] = NULL; /* flag for no virtual arrays */
+  }
 }
 
 #endif /* C_LOSSLESS_SUPPORTED */

@@ -19,19 +19,222 @@
  */
 
 #include "jinclude.h"
-#if BITS_IN_JSAMPLE != 16 || defined(D_LOSSLESS_SUPPORTED)
-#include "jdmainct.h"
-#include "jdcoefct.h"
-#else
+#include <stdint.h>
 #define JPEG_INTERNALS
 #include "jpeglib.h"
+#include "jpegapicomp.h"
+#include "jsamplecomp.h"
+
+/* Private controller layouts are local while the headers' static helpers are
+ * replaced with bounded Safe C implementations in this translation unit. */
+#ifndef D_PROGRESSIVE_SUPPORTED
+#undef BLOCK_SMOOTHING_SUPPORTED
 #endif
+typedef struct {
+  struct jpeg_d_main_controller pub;
+  _JSAMPARRAY buffer[MAX_COMPONENTS];
+  boolean buffer_full;
+  JDIMENSION rowgroup_ctr;
+  _JSAMPIMAGE xbuffer[2];
+  int whichptr;
+  int context_state;
+  JDIMENSION rowgroups_avail;
+  JDIMENSION iMCU_row_ctr;
+} my_main_controller;
+
+typedef my_main_controller *my_main_ptr;
+
+typedef struct {
+  struct jpeg_d_coef_controller pub;
+  JDIMENSION MCU_ctr;
+  int MCU_vert_offset;
+  int MCU_rows_per_iMCU_row;
+  JBLOCKROW MCU_buffer[D_MAX_BLOCKS_IN_MCU];
+  JCOEF *workspace;
+#ifdef D_MULTISCAN_FILES_SUPPORTED
+  jvirt_barray_ptr whole_image[MAX_COMPONENTS];
+#endif
+#ifdef BLOCK_SMOOTHING_SUPPORTED
+  int *J_NULLABLE coef_bits_latch;
+#define SAVED_COEFS  10
+#endif
+} my_coef_controller;
+
+typedef my_coef_controller *my_coef_ptr;
+
+#define CTX_PREPARE_FOR_IMCU    0
+#define CTX_PROCESS_IMCU        1
+#define CTX_POSTPONED_ROW       2
 #include "jdmaster.h"
 #include "jdmerge.h"
 #include "jdsample.h"
 #include "jmemsys.h"
 #ifdef WITH_PROFILE
 #include "tjutil.h"
+#endif
+
+/* The common record is the ABI prefix of jpeg_decompress_struct. */
+J_UNSAFE static INLINE j_common_ptr
+jdapistd_common(j_decompress_ptr cinfo)
+{
+  return (j_common_ptr)cinfo;
+}
+
+#if BITS_IN_JSAMPLE != 16 || defined(D_LOSSLESS_SUPPORTED)
+/* Private controllers and upsamplers share their public ABI prefix. */
+J_UNSAFE static INLINE my_main_ptr
+jdapistd_main(struct jpeg_d_main_controller *p)
+{
+  return (my_main_ptr)p;
+}
+
+J_UNSAFE static INLINE my_coef_ptr
+jdapistd_coef(struct jpeg_d_coef_controller *p)
+{
+  return (my_coef_ptr)p;
+}
+#endif
+
+J_UNSAFE static INLINE my_master_ptr
+jdapistd_master(struct jpeg_decomp_master *p)
+{
+  return (my_master_ptr)p;
+}
+
+J_UNSAFE static INLINE my_upsample_ptr
+jdapistd_upsample(struct jpeg_upsampler *p)
+{
+  return (my_upsample_ptr)p;
+}
+
+#ifdef UPSAMPLE_MERGING_SUPPORTED
+J_UNSAFE static INLINE my_merged_upsample_ptr
+jdapistd_merged_upsample(struct jpeg_upsampler *p)
+{
+  return (my_merged_upsample_ptr)p;
+}
+#endif
+
+#ifdef __SAFE_C__
+typedef jpeg_component_info * __bidi_indexable jdapistd_component_view;
+#else
+typedef jpeg_component_info *jdapistd_component_view;
+#endif
+
+J_UNSAFE static INLINE jdapistd_component_view
+jdapistd_components(j_decompress_ptr cinfo)
+{
+  if (cinfo->comp_info == NULL || cinfo->num_components <= 0)
+    J_SAFE_ABORT();
+  return J_FORGE_BIDI(jpeg_component_info *, cinfo->comp_info,
+                      (size_t)cinfo->num_components);
+}
+
+#if BITS_IN_JSAMPLE != 16 || defined(D_LOSSLESS_SUPPORTED)
+#ifdef __SAFE_C__
+typedef _JSAMPROW * __bidi_indexable jdapistd_row_view;
+typedef _JSAMPARRAY * __bidi_indexable jdapistd_image_view;
+#else
+typedef _JSAMPROW *jdapistd_row_view;
+typedef _JSAMPARRAY *jdapistd_image_view;
+#endif
+
+static INLINE _JSAMPIMAGE
+jdapistd_ximage(my_main_ptr main_ptr, int which)
+{
+  return which == 0 ? main_ptr->xbuffer[0] : main_ptr->xbuffer[1];
+}
+
+J_UNSAFE static INLINE _JSAMPARRAY
+jdapistd_xbuf_get(my_main_ptr main_ptr, int which, int ci, int components)
+{
+  _JSAMPIMAGE image = jdapistd_ximage(main_ptr, which);
+  jdapistd_image_view images;
+  if (image == NULL)
+    J_SAFE_ABORT();
+  images = J_FORGE_BIDI(_JSAMPARRAY *, image, (size_t)components);
+  return images[ci];
+}
+
+/* Recover one funny-pointer list and forge exactly its rgroup*(M+4) slots.
+ * The stored API cursor has no bounds and negative context indices cannot be
+ * represented by a new view; the allocation-time layout is the trust boundary. */
+J_UNSAFE static INLINE jdapistd_row_view
+jdapistd_xbuf_view(my_main_ptr main_ptr, int which, int ci, int components,
+                   int rgroup, int M)
+{
+  _JSAMPARRAY p = jdapistd_xbuf_get(main_ptr, which, ci, components);
+  intptr_t address;
+  if (p == NULL)
+    J_SAFE_ABORT();
+  address = (intptr_t)p - (intptr_t)rgroup * sizeof(_JSAMPROW);
+  return J_FORGE_BIDI(_JSAMPROW *, (void *)address,
+                      (size_t)(rgroup * (M + 4)));
+}
+#endif
+
+#undef ERREXIT
+#define ERREXIT(cinfo, code) \
+  ((cinfo)->err->msg_code = (code), \
+   (*(cinfo)->err->error_exit) (jdapistd_common(cinfo)))
+#undef ERREXIT1
+#define ERREXIT1(cinfo, code, p1) \
+  ((cinfo)->err->msg_code = (code), \
+   (cinfo)->err->msg_parm.i[0] = (p1), \
+   (*(cinfo)->err->error_exit) (jdapistd_common(cinfo)))
+#undef WARNMS
+#define WARNMS(cinfo, code) \
+  ((cinfo)->err->msg_code = (code), \
+   (*(cinfo)->err->emit_message) (jdapistd_common(cinfo), -1))
+
+#if BITS_IN_JSAMPLE != 16 || defined(D_LOSSLESS_SUPPORTED)
+LOCAL(void)
+start_iMCU_row(j_decompress_ptr cinfo)
+{
+  my_coef_ptr coef = jdapistd_coef(cinfo->coef);
+
+  if (cinfo->comps_in_scan > 1) {
+    coef->MCU_rows_per_iMCU_row = 1;
+  } else {
+    jpeg_component_info *comp = cinfo->cur_comp_info[0];
+    if (comp == NULL)
+      J_SAFE_ABORT();
+    if (cinfo->input_iMCU_row < (cinfo->total_iMCU_rows - 1))
+      coef->MCU_rows_per_iMCU_row = comp->v_samp_factor;
+    else
+      coef->MCU_rows_per_iMCU_row = comp->last_row_height;
+  }
+  coef->MCU_ctr = 0;
+  coef->MCU_vert_offset = 0;
+}
+
+LOCAL(void)
+set_wraparound_pointers(j_decompress_ptr cinfo)
+{
+  my_main_ptr main_ptr = jdapistd_main(cinfo->main);
+  int ci, i, rgroup;
+  int M = cinfo->_min_DCT_scaled_size;
+  jpeg_component_info *compptr;
+  jdapistd_component_view components;
+  jdapistd_row_view xbuf0, xbuf1;
+
+  components = jdapistd_components(cinfo);
+  for (ci = 0; ci < cinfo->num_components; ci++) {
+    compptr = &components[ci];
+    rgroup = (compptr->v_samp_factor * compptr->_DCT_scaled_size) /
+      cinfo->_min_DCT_scaled_size;
+    xbuf0 = jdapistd_xbuf_view(main_ptr, 0, ci, cinfo->num_components,
+                               rgroup, M);
+    xbuf1 = jdapistd_xbuf_view(main_ptr, 1, ci, cinfo->num_components,
+                               rgroup, M);
+    for (i = 0; i < rgroup; i++) {
+      xbuf0[i] = xbuf0[rgroup * (M + 2) + i];
+      xbuf1[i] = xbuf1[rgroup * (M + 2) + i];
+      xbuf0[rgroup * (M + 3) + i] = xbuf0[i + rgroup];
+      xbuf1[rgroup * (M + 3) + i] = xbuf1[i + rgroup];
+    }
+  }
+}
 #endif
 
 #if BITS_IN_JSAMPLE == 8
@@ -72,7 +275,7 @@ jpeg_start_decompress(j_decompress_ptr cinfo)
         int retcode;
         /* Call progress monitor hook if present */
         if (cinfo->progress != NULL)
-          (*cinfo->progress->progress_monitor) ((j_common_ptr)cinfo);
+          (*cinfo->progress->progress_monitor) (jdapistd_common(cinfo));
         /* Absorb some more input */
         retcode = (*cinfo->inputctl->consume_input) (cinfo);
         if (retcode == JPEG_SUSPENDED)
@@ -127,7 +330,7 @@ output_pass_setup(j_decompress_ptr cinfo)
       if (cinfo->progress != NULL) {
         cinfo->progress->pass_counter = (long)cinfo->output_scanline;
         cinfo->progress->pass_limit = (long)cinfo->output_height;
-        (*cinfo->progress->progress_monitor) ((j_common_ptr)cinfo);
+        (*cinfo->progress->progress_monitor) (jdapistd_common(cinfo));
       }
       /* Process some data */
       last_scanline = cinfo->output_scanline;
@@ -193,8 +396,9 @@ _jpeg_crop_scanline(j_decompress_ptr cinfo, JDIMENSION *xoffset,
   JDIMENSION input_xoffset;
   boolean reinit_upsampler = FALSE;
   jpeg_component_info *compptr;
+  jdapistd_component_view components;
 #ifdef UPSAMPLE_MERGING_SUPPORTED
-  my_master_ptr master = (my_master_ptr)cinfo->master;
+  my_master_ptr master = jdapistd_master(cinfo->master);
 #endif
 
   if (cinfo->data_precision != BITS_IN_JSAMPLE)
@@ -255,7 +459,7 @@ _jpeg_crop_scanline(j_decompress_ptr cinfo, JDIMENSION *xoffset,
   cinfo->output_width = *width;
 #ifdef UPSAMPLE_MERGING_SUPPORTED
   if (master->using_merged_upsample && cinfo->max_v_samp_factor == 2) {
-    my_merged_upsample_ptr upsample = (my_merged_upsample_ptr)cinfo->upsample;
+    my_merged_upsample_ptr upsample = jdapistd_merged_upsample(cinfo->upsample);
     upsample->out_row_width =
       cinfo->output_width * cinfo->out_color_components;
   }
@@ -269,8 +473,15 @@ _jpeg_crop_scanline(j_decompress_ptr cinfo, JDIMENSION *xoffset,
     (JDIMENSION)jdiv_round_up((long)(*xoffset + cinfo->output_width),
                               (long)align) - 1;
 
-  for (ci = 0, compptr = cinfo->comp_info; ci < cinfo->num_components;
-       ci++, compptr++) {
+  if (cinfo->comp_info == NULL)
+    J_SAFE_ABORT();
+  /* The API supplies num_components component records. */
+  J_UNSAFE_BEGIN
+  components = J_FORGE_BIDI(jpeg_component_info *, cinfo->comp_info,
+                            (size_t)cinfo->num_components);
+  J_UNSAFE_END;
+  for (ci = 0; ci < cinfo->num_components; ci++) {
+    compptr = &components[ci];
     int hsf = (cinfo->comps_in_scan == 1 && cinfo->num_components == 1) ?
               1 : compptr->h_samp_factor;
 
@@ -356,7 +567,7 @@ _jpeg_read_scanlines(j_decompress_ptr cinfo, _JSAMPARRAY scanlines,
   if (cinfo->progress != NULL) {
     cinfo->progress->pass_counter = (long)cinfo->output_scanline;
     cinfo->progress->pass_limit = (long)cinfo->output_height;
-    (*cinfo->progress->progress_monitor) ((j_common_ptr)cinfo);
+    (*cinfo->progress->progress_monitor) (jdapistd_common(cinfo));
   }
 
   /* Process some data */
@@ -404,11 +615,11 @@ read_and_discard_scanlines(j_decompress_ptr cinfo, JDIMENSION num_lines)
 {
   JDIMENSION n;
 #ifdef UPSAMPLE_MERGING_SUPPORTED
-  my_master_ptr master = (my_master_ptr)cinfo->master;
+  my_master_ptr master = jdapistd_master(cinfo->master);
 #endif
   _JSAMPLE dummy_sample[1] = { 0 };
-  _JSAMPROW dummy_row = dummy_sample;
-  _JSAMPARRAY scanlines = NULL;
+  _JSAMPROW J_SINGLE dummy_row = dummy_sample;
+  _JSAMPARRAY scanlines = &dummy_row;
   void (*color_convert) (j_decompress_ptr cinfo, _JSAMPIMAGE input_buf,
                          JDIMENSION input_row, _JSAMPARRAY output_buf,
                          int num_rows) = NULL;
@@ -422,10 +633,6 @@ read_and_discard_scanlines(j_decompress_ptr cinfo, JDIMENSION num_lines)
       cinfo->cconvert->_color_convert) {
     color_convert = cinfo->cconvert->_color_convert;
     cinfo->cconvert->_color_convert = noop_convert;
-    /* This just prevents UBSan from complaining about adding 0 to a NULL
-     * pointer.  The pointer isn't actually used.
-     */
-    scanlines = &dummy_row;
   }
 
   if (cinfo->quantize_colors && cinfo->cquantize &&
@@ -436,7 +643,7 @@ read_and_discard_scanlines(j_decompress_ptr cinfo, JDIMENSION num_lines)
 
 #ifdef UPSAMPLE_MERGING_SUPPORTED
   if (master->using_merged_upsample && cinfo->max_v_samp_factor == 2) {
-    my_merged_upsample_ptr upsample = (my_merged_upsample_ptr)cinfo->upsample;
+    my_merged_upsample_ptr upsample = jdapistd_merged_upsample(cinfo->upsample);
     scanlines = &upsample->spare_row;
   }
 #endif
@@ -444,10 +651,10 @@ read_and_discard_scanlines(j_decompress_ptr cinfo, JDIMENSION num_lines)
   for (n = 0; n < num_lines; n++)
     _jpeg_read_scanlines(cinfo, scanlines, 1);
 
-  if (color_convert)
+  if (color_convert && cinfo->cconvert)
     cinfo->cconvert->_color_convert = color_convert;
 
-  if (color_quantize)
+  if (color_quantize && cinfo->cquantize)
     cinfo->cquantize->_color_quantize = color_quantize;
 }
 
@@ -461,7 +668,7 @@ LOCAL(void)
 increment_simple_rowgroup_ctr(j_decompress_ptr cinfo, JDIMENSION rows)
 {
   JDIMENSION rows_left;
-  my_main_ptr main_ptr = (my_main_ptr)cinfo->main;
+  my_main_ptr main_ptr = jdapistd_main(cinfo->main);
 
   if (!cinfo->upsample->need_context_rows && cinfo->max_v_samp_factor != 1) {
     read_and_discard_scanlines(cinfo, rows);
@@ -494,9 +701,9 @@ increment_simple_rowgroup_ctr(j_decompress_ptr cinfo, JDIMENSION rows)
 GLOBAL(JDIMENSION)
 _jpeg_skip_scanlines(j_decompress_ptr cinfo, JDIMENSION num_lines)
 {
-  my_main_ptr main_ptr = (my_main_ptr)cinfo->main;
-  my_coef_ptr coef = (my_coef_ptr)cinfo->coef;
-  my_master_ptr master = (my_master_ptr)cinfo->master;
+  my_main_ptr main_ptr = jdapistd_main(cinfo->main);
+  my_coef_ptr coef = jdapistd_coef(cinfo->coef);
+  my_master_ptr master = jdapistd_master(cinfo->master);
   JDIMENSION i, x;
   int y;
   JDIMENSION lines_per_iMCU_row, lines_left_in_iMCU_row, lines_after_iMCU_row;
@@ -574,12 +781,12 @@ _jpeg_skip_scanlines(j_decompress_ptr cinfo, JDIMENSION num_lines)
 #ifdef UPSAMPLE_MERGING_SUPPORTED
     if (master->using_merged_upsample) {
       my_merged_upsample_ptr upsample =
-        (my_merged_upsample_ptr)cinfo->upsample;
+        jdapistd_merged_upsample(cinfo->upsample);
       upsample->spare_full = FALSE;
     } else
 #endif
     {
-      my_upsample_ptr upsample = (my_upsample_ptr)cinfo->upsample;
+      my_upsample_ptr upsample = jdapistd_upsample(cinfo->upsample);
       upsample->next_row_out = cinfo->max_v_samp_factor;
       upsample->rows_to_go = cinfo->output_height - cinfo->output_scanline;
     }
@@ -597,12 +804,12 @@ _jpeg_skip_scanlines(j_decompress_ptr cinfo, JDIMENSION num_lines)
 #ifdef UPSAMPLE_MERGING_SUPPORTED
       if (master->using_merged_upsample) {
         my_merged_upsample_ptr upsample =
-          (my_merged_upsample_ptr)cinfo->upsample;
+          jdapistd_merged_upsample(cinfo->upsample);
         upsample->spare_full = FALSE;
       } else
 #endif
       {
-        my_upsample_ptr upsample = (my_upsample_ptr)cinfo->upsample;
+        my_upsample_ptr upsample = jdapistd_upsample(cinfo->upsample);
         upsample->next_row_out = cinfo->max_v_samp_factor;
         upsample->rows_to_go = cinfo->output_height - cinfo->output_scanline;
       }
@@ -643,12 +850,12 @@ _jpeg_skip_scanlines(j_decompress_ptr cinfo, JDIMENSION num_lines)
 #ifdef UPSAMPLE_MERGING_SUPPORTED
     if (master->using_merged_upsample) {
       my_merged_upsample_ptr upsample =
-        (my_merged_upsample_ptr)cinfo->upsample;
+        jdapistd_merged_upsample(cinfo->upsample);
       upsample->rows_to_go = cinfo->output_height - cinfo->output_scanline;
     } else
 #endif
     {
-      my_upsample_ptr upsample = (my_upsample_ptr)cinfo->upsample;
+      my_upsample_ptr upsample = jdapistd_upsample(cinfo->upsample);
       upsample->rows_to_go = cinfo->output_height - cinfo->output_scanline;
     }
     return num_lines;
@@ -703,12 +910,12 @@ _jpeg_skip_scanlines(j_decompress_ptr cinfo, JDIMENSION num_lines)
    */
 #ifdef UPSAMPLE_MERGING_SUPPORTED
   if (master->using_merged_upsample) {
-    my_merged_upsample_ptr upsample = (my_merged_upsample_ptr)cinfo->upsample;
+    my_merged_upsample_ptr upsample = jdapistd_merged_upsample(cinfo->upsample);
     upsample->rows_to_go = cinfo->output_height - cinfo->output_scanline;
   } else
 #endif
   {
-    my_upsample_ptr upsample = (my_upsample_ptr)cinfo->upsample;
+    my_upsample_ptr upsample = jdapistd_upsample(cinfo->upsample);
     upsample->rows_to_go = cinfo->output_height - cinfo->output_scanline;
   }
 
@@ -744,7 +951,7 @@ _jpeg_read_raw_data(j_decompress_ptr cinfo, _JSAMPIMAGE data,
   if (cinfo->progress != NULL) {
     cinfo->progress->pass_counter = (long)cinfo->output_scanline;
     cinfo->progress->pass_limit = (long)cinfo->output_height;
-    (*cinfo->progress->progress_monitor) ((j_common_ptr)cinfo);
+    (*cinfo->progress->progress_monitor) (jdapistd_common(cinfo));
   }
 
   /* Verify that at least one iMCU row can be returned. */

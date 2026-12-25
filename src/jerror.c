@@ -21,7 +21,9 @@
  * These routines are used by both the compression and decompression code.
  */
 
-/* this is not a core library module, so it doesn't define JPEG_INTERNALS */
+/* Define JPEG_INTERNALS so every Safe C translation unit sees the same
+ * internal record definitions and link-time type signatures agree. */
+#define JPEG_INTERNALS
 #include "jinclude.h"
 #include "jpeglib.h"
 #include "jversion.h"
@@ -44,11 +46,10 @@
 
 #define JMESSAGE(code, string)  string,
 
-static const char * const jpeg_std_message_table[] = {
+static const char *J_NULLABLE const jpeg_std_message_table[] = {
 #include "jerror.h"
   NULL
 };
-
 
 /*
  * Error exit handler: must not return to caller.
@@ -155,45 +156,87 @@ format_message(j_common_ptr cinfo, char *buffer)
 {
   struct jpeg_error_mgr *err = cinfo->err;
   int msg_code = err->msg_code;
-  const char *msgtext = NULL;
-  const char *msgptr;
+#ifdef __SAFE_C__
+  const char * const * __bidi_indexable jpeg_table;
+  const char * const * __bidi_indexable addon_table;
+  char * __bidi_indexable buffer_view;
+#else
+  const char * const *jpeg_table;
+  const char * const *addon_table;
+  char *buffer_view;
+#endif
+  const char *J_NULLABLE J_NULL_TERMINATED msgtext = NULL;
+#ifdef __SAFE_C__
+  const char * __bidi_indexable msgview;
+#else
+  const char *msgview;
+#endif
+  size_t msglen, mi;
   char ch;
   boolean isstring;
 
+  /* The API promises a JMSG_LENGTH_MAX-byte output buffer. */
+  J_UNSAFE_BEGIN
+  buffer_view = J_FORGE_BYTES(char *, buffer, JMSG_LENGTH_MAX);
+  J_UNSAFE_END;
+
   /* Look up message string in proper table */
   if (msg_code > 0 && msg_code <= err->last_jpeg_message) {
-    msgtext = err->jpeg_message_table[msg_code];
+    J_UNSAFE_BEGIN
+    jpeg_table = J_FORGE_BIDI(const char * const *, err->jpeg_message_table,
+                              (size_t)err->last_jpeg_message + 1);
+    J_UNSAFE_END;
+    msgtext = jpeg_table[msg_code];
   } else if (err->addon_message_table != NULL &&
              msg_code >= err->first_addon_message &&
              msg_code <= err->last_addon_message) {
-    msgtext = err->addon_message_table[msg_code - err->first_addon_message];
+    J_UNSAFE_BEGIN
+    addon_table = J_FORGE_BIDI(const char * const *, err->addon_message_table,
+                               (size_t)(err->last_addon_message -
+                                        err->first_addon_message) + 1);
+    J_UNSAFE_END;
+    msgtext = addon_table[msg_code - err->first_addon_message];
   }
 
   /* Defend against bogus message number */
   if (msgtext == NULL) {
     err->msg_parm.i[0] = msg_code;
-    msgtext = err->jpeg_message_table[0];
+    J_UNSAFE_BEGIN
+    jpeg_table = J_FORGE_BIDI(const char * const *, err->jpeg_message_table,
+                              (size_t)err->last_jpeg_message + 1);
+    J_UNSAFE_END;
+    msgtext = jpeg_table[0];
   }
+  if (msgtext == NULL)
+    return;
 
   /* Check for string parameter, as indicated by %s in the message text */
   isstring = FALSE;
-  msgptr = msgtext;
-  while ((ch = *msgptr++) != '\0') {
+  msglen = strlen(msgtext);
+  J_UNSAFE_BEGIN
+  msgview = J_NULL_TERM_TO_INDEXABLE(msgtext);
+  J_UNSAFE_END;
+  for (mi = 0; mi < msglen; mi++) {
+    ch = msgview[mi];
     if (ch == '%') {
-      if (*msgptr == 's') isstring = TRUE;
+      if (mi + 1 < msglen && msgview[mi + 1] == 's') isstring = TRUE;
       break;
     }
   }
 
   /* Format the message into the passed buffer */
+  /* The selected message table supplies the format and its argument types.
+   * This is the sole dynamic-format libc trust boundary. */
+  J_UNSAFE_BEGIN
   if (isstring)
-    SNPRINTF(buffer, JMSG_LENGTH_MAX, msgtext, err->msg_parm.s);
+    SNPRINTF(buffer_view, JMSG_LENGTH_MAX, msgtext, err->msg_parm.s);
   else
-    SNPRINTF(buffer, JMSG_LENGTH_MAX, msgtext,
+    SNPRINTF(buffer_view, JMSG_LENGTH_MAX, msgtext,
              err->msg_parm.i[0], err->msg_parm.i[1],
              err->msg_parm.i[2], err->msg_parm.i[3],
              err->msg_parm.i[4], err->msg_parm.i[5],
              err->msg_parm.i[6], err->msg_parm.i[7]);
+  J_UNSAFE_END;
 }
 
 

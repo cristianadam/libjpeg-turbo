@@ -20,6 +20,36 @@
 #include "tjutil.h"
 #endif
 
+/* The common record is the ABI prefix of both public JPEG records.  These
+ * helpers isolate the intentional type-punning from the safe call sites. */
+J_UNSAFE static INLINE j_decompress_ptr
+jcomapi_decompress(j_common_ptr cinfo)
+{
+  return (j_decompress_ptr)cinfo;
+}
+
+#ifdef WITH_PROFILE
+J_UNSAFE static INLINE j_compress_ptr
+jcomapi_compress(j_common_ptr cinfo)
+{
+  return (j_compress_ptr)cinfo;
+}
+#endif
+
+J_UNSAFE static INLINE JQUANT_TBL *
+jcomapi_quant_from_void(void *p)
+{
+  /* The allocator returned one JQUANT_TBL object. */
+  return (JQUANT_TBL *)p;
+}
+
+J_UNSAFE static INLINE JHUFF_TBL *
+jcomapi_huff_from_void(void *p)
+{
+  /* The allocator returned one JHUFF_TBL object. */
+  return (JHUFF_TBL *)p;
+}
+
 
 /*
  * Abort processing of a JPEG compression or decompression operation,
@@ -54,21 +84,21 @@ jpeg_abort(j_common_ptr cinfo)
     /* Try to keep application from accessing now-deleted marker list.
      * A bit kludgy to do it here, but this is the most central place.
      */
-    ((j_decompress_ptr)cinfo)->marker_list = NULL;
-    ((j_decompress_ptr)cinfo)->master->marker_list_end = NULL;
+    jcomapi_decompress(cinfo)->marker_list = NULL;
+    jcomapi_decompress(cinfo)->master->marker_list_end = NULL;
   } else {
     cinfo->global_state = CSTATE_START;
   }
 
 #ifdef WITH_PROFILE
   if (cinfo->is_decompressor) {
-    if (((j_decompress_ptr)cinfo)->master->total_start > 0.0)
-      ((j_decompress_ptr)cinfo)->master->total_elapsed +=
-        getTime() - ((j_decompress_ptr)cinfo)->master->total_start;
+    if (jcomapi_decompress(cinfo)->master->total_start > 0.0)
+      jcomapi_decompress(cinfo)->master->total_elapsed +=
+        getTime() - jcomapi_decompress(cinfo)->master->total_start;
   } else {
-    if (((j_compress_ptr)cinfo)->master->total_start > 0.0)
-      ((j_compress_ptr)cinfo)->master->total_elapsed +=
-        getTime() - ((j_compress_ptr)cinfo)->master->total_start;
+    if (jcomapi_compress(cinfo)->master->total_start > 0.0)
+      jcomapi_compress(cinfo)->master->total_elapsed +=
+        getTime() - jcomapi_compress(cinfo)->master->total_start;
   }
 #endif
 }
@@ -90,7 +120,7 @@ jpeg_destroy(j_common_ptr cinfo)
 {
 #ifdef WITH_PROFILE
   if (cinfo->is_decompressor) {
-    j_decompress_ptr dinfo = (j_decompress_ptr)cinfo;
+    j_decompress_ptr dinfo = jcomapi_decompress(cinfo);
 
     if (dinfo->master->entropy_mcoeffs > 0.0) {
       fprintf(stderr, "Entropy decoding:    %14.6f Mcoefficients/sec",
@@ -141,7 +171,7 @@ jpeg_destroy(j_common_ptr cinfo)
       fprintf(stderr, "\n");
     }
   } else {
-    j_compress_ptr _cinfo = (j_compress_ptr)cinfo;
+    j_compress_ptr _cinfo = jcomapi_compress(cinfo);
 
     if (_cinfo->master->cconvert_mpixels > 0.0) {
       fprintf(stderr, "Color conversion:    %14.6f Mpixels/sec",
@@ -224,8 +254,12 @@ jpeg_alloc_quant_table(j_common_ptr cinfo)
 {
   JQUANT_TBL *tbl;
 
-  tbl = (JQUANT_TBL *)
-    (*cinfo->mem->alloc_small) (cinfo, JPOOL_PERMANENT, sizeof(JQUANT_TBL));
+  /* The public API requires an initialized object.  Do not return a null
+   * table through its non-null declaration if that contract is violated. */
+  if (cinfo->mem == NULL)
+    J_SAFE_ABORT();
+  tbl = jcomapi_quant_from_void
+    ((*cinfo->mem->alloc_small) (cinfo, JPOOL_PERMANENT, sizeof(JQUANT_TBL)));
   tbl->sent_table = FALSE;      /* make sure this is false in any new table */
   return tbl;
 }
@@ -236,8 +270,10 @@ jpeg_alloc_huff_table(j_common_ptr cinfo)
 {
   JHUFF_TBL *tbl;
 
-  tbl = (JHUFF_TBL *)
-    (*cinfo->mem->alloc_small) (cinfo, JPOOL_PERMANENT, sizeof(JHUFF_TBL));
+  if (cinfo->mem == NULL)
+    J_SAFE_ABORT();
+  tbl = jcomapi_huff_from_void
+    ((*cinfo->mem->alloc_small) (cinfo, JPOOL_PERMANENT, sizeof(JHUFF_TBL)));
   tbl->sent_table = FALSE;      /* make sure this is false in any new table */
   return tbl;
 }

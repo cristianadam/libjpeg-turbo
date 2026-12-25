@@ -67,13 +67,16 @@ ALIGN(16) static const uint8_t jsimd_h2_downsample_consts[] = {
  * without smoothing.
  */
 
-HIDDEN void
+HIDDEN J_SIMD_UNSAFE void
 jsimd_h2v1_downsample_neon(JDIMENSION image_width, int max_v_samp_factor,
                            JDIMENSION v_samp_factor,
                            JDIMENSION width_in_blocks, JSAMPARRAY input_data,
                            JSAMPARRAY output_data)
 {
-  JSAMPROW inptr, outptr;
+  /* Each plane has v_samp_factor rows; row widths are set by the caller. */
+  jsimd_rows input = (jsimd_rows)(void *)input_data;
+  jsimd_rows output = (jsimd_rows)(void *)output_data;
+  jsimd_row inptr, outptr;
   /* Load expansion mask to pad remaining elements of last DCT block. */
   const int mask_offset = 16 * ((width_in_blocks * 2 * DCTSIZE) - image_width);
   const uint8x16_t expand_mask =
@@ -84,8 +87,8 @@ jsimd_h2v1_downsample_neon(JDIMENSION image_width, int max_v_samp_factor,
   unsigned i, outrow;
 
   for (outrow = 0; outrow < v_samp_factor; outrow++) {
-    outptr = output_data[outrow];
-    inptr = input_data[outrow];
+    outptr = output[outrow];
+    inptr = input[outrow];
 
     /* Downsample all but the last DCT block of components. */
     for (i = 0; i < width_in_blocks - 1; i++) {
@@ -124,13 +127,16 @@ jsimd_h2v1_downsample_neon(JDIMENSION image_width, int max_v_samp_factor,
  * without smoothing.
  */
 
-HIDDEN void
+HIDDEN J_SIMD_UNSAFE void
 jsimd_h2v2_downsample_neon(JDIMENSION image_width, int max_v_samp_factor,
                            JDIMENSION v_samp_factor,
                            JDIMENSION width_in_blocks, JSAMPARRAY input_data,
                            JSAMPARRAY output_data)
 {
-  JSAMPROW inptr0, inptr1, outptr;
+  /* The second input row is required by the 2:1 vertical kernel. */
+  jsimd_rows input = (jsimd_rows)(void *)input_data;
+  jsimd_rows output = (jsimd_rows)(void *)output_data;
+  jsimd_row inptr0, inptr1, outptr;
   /* Load expansion mask to pad remaining elements of last DCT block. */
   const int mask_offset = 16 * ((width_in_blocks * 2 * DCTSIZE) - image_width);
   const uint8x16_t expand_mask =
@@ -141,9 +147,9 @@ jsimd_h2v2_downsample_neon(JDIMENSION image_width, int max_v_samp_factor,
   unsigned i, outrow;
 
   for (outrow = 0; outrow < v_samp_factor; outrow++) {
-    outptr = output_data[outrow];
-    inptr0 = input_data[outrow];
-    inptr1 = input_data[outrow + 1];
+    outptr = output[outrow];
+    inptr0 = input[outrow];
+    inptr1 = input[outrow + 1];
 
     /* Downsample all but the last DCT block of components. */
     for (i = 0; i < width_in_blocks - 1; i++) {

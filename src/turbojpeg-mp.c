@@ -70,6 +70,23 @@
 #define _GET_STRING(name, suffix)  #name #suffix
 #define GET_STRING(name, suffix)  _GET_STRING(name, suffix)
 
+/* libjpeg's scanline API uses mutable row pointers even for read-only input.
+ * Keep that legacy const-cast trust boundary in one typed helper. */
+J_UNSAFE static INLINE _JSAMPROW
+GET_NAME(tj_row_cast, BITS_IN_JSAMPLE)(const _JSAMPLE *p)
+{
+  return (_JSAMPROW)p;
+}
+
+/* Allocated image buffers cross the public API as opaque pointers. */
+J_UNSAFE static INLINE _JSAMPLE *J_NULLABLE
+GET_NAME(tj_buffer_return, BITS_IN_JSAMPLE)(void *J_NULLABLE p)
+{
+  return (_JSAMPLE *)p;
+}
+
+typedef _JSAMPLE *J_NULLABLE GET_NAME(tj_load_image_ptr, BITS_IN_JSAMPLE);
+
 
 /******************************** Compressor *********************************/
 
@@ -82,6 +99,8 @@ DLLEXPORT int GET_NAME(tj3Compress, BITS_IN_JSAMPLE)
   int i, retval = 0;
   boolean alloc = TRUE;
   _JSAMPROW *row_pointer = NULL;
+  TJ_VIEW(const _JSAMPLE) src_view;
+  TJ_VIEW(_JSAMPROW) row_view;
 
   GET_CINSTANCE(handle)
   if ((this->init & COMPRESS) == 0)
@@ -104,6 +123,12 @@ DLLEXPORT int GET_NAME(tj3Compress, BITS_IN_JSAMPLE)
   if ((row_pointer = (_JSAMPROW *)malloc(sizeof(_JSAMPROW) * height)) == NULL)
     THROW("Memory allocation failure");
 
+  J_UNSAFE_BEGIN
+  src_view = J_FORGE_BIDI(const _JSAMPLE *, srcBuf,
+                          (size_t)height * (size_t)pitch);
+  row_view = J_FORGE_BIDI(_JSAMPROW *, row_pointer, (size_t)height);
+  J_UNSAFE_END;
+
   CATCH_LIBJPEG(this);
 
   cinfo->image_width = width;
@@ -121,26 +146,28 @@ DLLEXPORT int GET_NAME(tj3Compress, BITS_IN_JSAMPLE)
   setCompDefaults(this, pixelFormat, FALSE);
   if (this->noRealloc) alloc = FALSE;
   CHECK_DESTINATION_MGRS(1);
-  cinfo->dest = this->dstMgrs[0];
+  cinfo->dest = tj_dstmgrs_get(this, 0);
   jpeg_mem_dest_tj(cinfo, jpegBuf, jpegSize, alloc);
-  this->dstMgrs[0] = cinfo->dest;
+  tj_dstmgrs_set(this, 0, cinfo->dest);
 
   jpeg_start_compress(cinfo, TRUE);
   if (this->iccBuf != NULL && this->iccSize != 0)
     jpeg_write_icc_profile(cinfo, this->iccBuf, (unsigned int)this->iccSize);
   for (i = 0; i < height; i++) {
     if (this->bottomUp)
-      row_pointer[i] = (_JSAMPROW)&srcBuf[(height - i - 1) * (size_t)pitch];
+      row_view[i] = GET_NAME(tj_row_cast, BITS_IN_JSAMPLE)
+        (src_view + (height - i - 1) * (size_t)pitch);
     else
-      row_pointer[i] = (_JSAMPROW)&srcBuf[i * (size_t)pitch];
+      row_view[i] = GET_NAME(tj_row_cast, BITS_IN_JSAMPLE)
+        (src_view + i * (size_t)pitch);
   }
   while (cinfo->next_scanline < cinfo->image_height)
-    _jpeg_write_scanlines(cinfo, &row_pointer[cinfo->next_scanline],
+    _jpeg_write_scanlines(cinfo, row_view + cinfo->next_scanline,
                           cinfo->image_height - cinfo->next_scanline);
   jpeg_finish_compress(cinfo);
 
 bailout:
-  if (cinfo->global_state > CSTATE_START && alloc)
+  if (cinfo->global_state > CSTATE_START && alloc && cinfo->dest != NULL)
     (*cinfo->dest->term_destination) (cinfo);
   if (cinfo->global_state > CSTATE_START || retval == -1)
     jpeg_abort_compress(cinfo);
@@ -160,12 +187,12 @@ DLLEXPORT int GET_NAME(tj3Decompress, BITS_IN_JSAMPLE)
   static const char FUNCTION_NAME[] =
     GET_STRING(tj3Decompress, BITS_IN_JSAMPLE);
   _JSAMPROW *row_pointer = NULL;
+  TJ_VIEW(_JSAMPLE) dst_view;
+  TJ_VIEW(_JSAMPROW) row_view;
   int croppedHeight, i, retval = 0;
 #if BITS_IN_JSAMPLE != 16
   int scaledWidth;
 #endif
-  struct my_progress_mgr progress;
-
   GET_DINSTANCE(handle);
   if ((this->init & DECOMPRESS) == 0)
     THROW("Instance has not been initialized for decompression");
@@ -175,14 +202,17 @@ DLLEXPORT int GET_NAME(tj3Decompress, BITS_IN_JSAMPLE)
     THROW("Invalid argument");
 
   if (this->scanLimit) {
-    memset(&progress, 0, sizeof(struct my_progress_mgr));
-    progress.pub.progress_monitor = my_progress_monitor;
-    progress.this = this;
-    dinfo->progress = &progress.pub;
+    this->progress.pub.progress_monitor = my_progress_monitor;
+    this->progress.pub.pass_counter = 0;
+    this->progress.pub.pass_limit = 0;
+    this->progress.pub.completed_passes = 0;
+    this->progress.pub.total_passes = 0;
+    this->progress.this = this;
+    dinfo->progress = &this->progress.pub;
   } else
     dinfo->progress = NULL;
 
-  dinfo->mem->max_memory_to_use = (long)this->maxMemory * 1048576L;
+  tj_decompress_mem(dinfo)->max_memory_to_use = (long)this->maxMemory * 1048576L;
 
   CATCH_LIBJPEG(this);
 
@@ -241,12 +271,19 @@ DLLEXPORT int GET_NAME(tj3Decompress, BITS_IN_JSAMPLE)
   if ((row_pointer =
        (_JSAMPROW *)malloc(sizeof(_JSAMPROW) * croppedHeight)) == NULL)
     THROW("Memory allocation failure");
+  J_UNSAFE_BEGIN
+  dst_view = J_FORGE_BIDI(_JSAMPLE *, dstBuf,
+                          (size_t)croppedHeight * (size_t)pitch);
+  row_view = J_FORGE_BIDI(_JSAMPROW *, row_pointer, (size_t)croppedHeight);
+  J_UNSAFE_END;
   CATCH_LIBJPEG(this);
   for (i = 0; i < (int)croppedHeight; i++) {
     if (this->bottomUp)
-      row_pointer[i] = &dstBuf[(croppedHeight - i - 1) * (size_t)pitch];
+      row_view[i] = GET_NAME(tj_row_cast, BITS_IN_JSAMPLE)
+        (dst_view + (croppedHeight - i - 1) * (size_t)pitch);
     else
-      row_pointer[i] = &dstBuf[i * (size_t)pitch];
+      row_view[i] = GET_NAME(tj_row_cast, BITS_IN_JSAMPLE)
+        (dst_view + i * (size_t)pitch);
   }
 
 #if BITS_IN_JSAMPLE != 16
@@ -261,8 +298,8 @@ DLLEXPORT int GET_NAME(tj3Decompress, BITS_IN_JSAMPLE)
     }
     while ((int)dinfo->output_scanline <
            this->croppingRegion.y + this->croppingRegion.h)
-      _jpeg_read_scanlines(dinfo, &row_pointer[dinfo->output_scanline -
-                                               this->croppingRegion.y],
+      _jpeg_read_scanlines(dinfo, row_view + dinfo->output_scanline -
+                           this->croppingRegion.y,
                            this->croppingRegion.y + this->croppingRegion.h -
                            dinfo->output_scanline);
     if (this->croppingRegion.y + this->croppingRegion.h !=
@@ -282,7 +319,7 @@ DLLEXPORT int GET_NAME(tj3Decompress, BITS_IN_JSAMPLE)
 #endif
   {
     while (dinfo->output_scanline < dinfo->output_height)
-      _jpeg_read_scanlines(dinfo, &row_pointer[dinfo->output_scanline],
+      _jpeg_read_scanlines(dinfo, row_view + dinfo->output_scanline,
                            dinfo->output_height - dinfo->output_scanline);
   }
   jpeg_finish_decompress(dinfo);
@@ -303,7 +340,8 @@ bailout:
 #ifndef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
 static
 #endif
-_JSAMPLE *GET_NAME(_tj3LoadImageFromFileHandle, BITS_IN_JSAMPLE)
+GET_NAME(tj_load_image_ptr, BITS_IN_JSAMPLE)
+GET_NAME(_tj3LoadImageFromFileHandle, BITS_IN_JSAMPLE)
   (tjhandle handle, FILE *file, int *width, int align, int *height,
    int *pixelFormat)
 {
@@ -312,11 +350,12 @@ _JSAMPLE *GET_NAME(_tj3LoadImageFromFileHandle, BITS_IN_JSAMPLE)
 
   int retval = 0, tempc;
   size_t pitch;
-  tjhandle handle2 = NULL;
+  tj_nullable_handle J_SINGLE handle2 = NULL;
   tjinstance *this2;
   j_compress_ptr cinfo = NULL;
   cjpeg_source_ptr src = NULL;
   _JSAMPLE *dstBuf = NULL;
+  TJ_VIEW(_JSAMPLE) dst_view;
   boolean invert;
 
   GET_TJINSTANCE(handle, NULL)
@@ -331,7 +370,7 @@ _JSAMPLE *GET_NAME(_tj3LoadImageFromFileHandle, BITS_IN_JSAMPLE)
      retrieval.  Create a new temporary instance to avoid interfering with the
      libjpeg state of the primary instance. */
   if ((handle2 = tj3Init(TJINIT_COMPRESS)) == NULL) return NULL;
-  this2 = (tjinstance *)handle2;
+  this2 = tj_instance_cast(handle2);
   cinfo = &this2->cinfo;
 
   if ((tempc = getc(file)) < 0 || ungetc(tempc, file) == EOF)
@@ -375,7 +414,7 @@ _JSAMPLE *GET_NAME(_tj3LoadImageFromFileHandle, BITS_IN_JSAMPLE)
 
   CATCH_LIBJPEG2();
 
-  cinfo->mem->max_memory_to_use = (long)this->maxMemory * 1048576L;
+  tj_compress_mem(cinfo)->max_memory_to_use = (long)this->maxMemory * 1048576L;
 
   src->input_file = file;
   /* Refuse to load images larger than the specified size. */
@@ -389,14 +428,14 @@ _JSAMPLE *GET_NAME(_tj3LoadImageFromFileHandle, BITS_IN_JSAMPLE)
     }
   } else if (tempc == 0x89 && (this->init & COMPRESS) &&
              (this->saveMarkers == 2 || this->saveMarkers == 4)) {
-    JOCTET *iccBuf = NULL;
+    JOCTET *J_NULLABLE J_SINGLE iccBuf = NULL;
     unsigned int iccLen = 0;
 
     if ((*src->read_icc_profile) (cinfo, src, &iccBuf, &iccLen) && iccBuf &&
         iccLen)
       tj3SetICCProfile(handle, (unsigned char *)iccBuf, iccLen);
   }
-  (*cinfo->mem->realize_virt_arrays) ((j_common_ptr)cinfo);
+  (*tj_compress_mem(cinfo)->realize_virt_arrays) (tj_common_compress(cinfo));
 
   *width = cinfo->image_width;  *height = cinfo->image_height;
   *pixelFormat = cs2pf[cinfo->in_color_space];
@@ -409,24 +448,40 @@ _JSAMPLE *GET_NAME(_tj3LoadImageFromFileHandle, BITS_IN_JSAMPLE)
       (unsigned long long)sizeof(_JSAMPLE) >
       (unsigned long long)((size_t)-1) ||
 #endif
-      (dstBuf = (_JSAMPLE *)malloc(pitch * (*height) *
-                                   sizeof(_JSAMPLE))) == NULL)
+      (dstBuf = GET_NAME(tj_buffer_return, BITS_IN_JSAMPLE)
+                 (malloc(pitch * (*height) * sizeof(_JSAMPLE)))) == NULL)
     THROW("Memory allocation failure");
+
+  J_UNSAFE_BEGIN
+  dst_view = J_FORGE_BIDI(_JSAMPLE *, dstBuf,
+                          (size_t)pitch * (size_t)(*height));
+  J_UNSAFE_END;
 
   CATCH_LIBJPEG2();
 
   while (cinfo->next_scanline < cinfo->image_height) {
     int i, nlines = (*src->get_pixel_rows) (cinfo, src);
+    TJ_VIEW(_JSAMPROW) src_rows;
+
+    J_UNSAFE_BEGIN
+    src_rows = J_FORGE_BIDI(_JSAMPROW *, src->_buffer, (size_t)nlines);
+    J_UNSAFE_END;
 
     for (i = 0; i < nlines; i++) {
-      _JSAMPLE *dstptr;
       int row;
+      int row_samples = *width * tjPixelSize[*pixelFormat];
+      TJ_VIEW(_JSAMPLE) dst_row_view;
+      TJ_VIEW(const _JSAMPLE) src_row_view;
 
       row = cinfo->next_scanline + i;
-      if (invert) dstptr = &dstBuf[((*height) - row - 1) * pitch];
-      else dstptr = &dstBuf[row * pitch];
-      memcpy(dstptr, src->_buffer[i],
-             (*width) * tjPixelSize[*pixelFormat] * sizeof(_JSAMPLE));
+      if (invert) row = (*height) - row - 1;
+      J_UNSAFE_BEGIN
+      dst_row_view = J_FORGE_BIDI(_JSAMPLE *, dst_view + row * pitch,
+                                  (size_t)row_samples);
+      src_row_view = J_FORGE_BIDI(const _JSAMPLE *, src_rows[i],
+                                  (size_t)row_samples);
+      J_UNSAFE_END;
+      memcpy(dst_row_view, src_row_view, (size_t)row_samples * sizeof(_JSAMPLE));
     }
     cinfo->next_scanline += nlines;
   }
@@ -436,13 +491,14 @@ bailout:
     (*src->finish_input) (cinfo, src);
   tj3Destroy(handle2);
   if (retval < 0) { free(dstBuf);  dstBuf = NULL; }
-  return dstBuf;
+  return GET_NAME(tj_buffer_return, BITS_IN_JSAMPLE)(dstBuf);
 }
 
 #endif /* BITS_IN_JSAMPLE != 16 || defined(C_LOSSLESS_SUPPORTED) */
 
-DLLEXPORT _JSAMPLE *GET_NAME(tj3LoadImage, BITS_IN_JSAMPLE)
-  (tjhandle handle, const char *filename, int *width, int align, int *height,
+DLLEXPORT GET_NAME(tj_load_image_ptr, BITS_IN_JSAMPLE)
+GET_NAME(tj3LoadImage, BITS_IN_JSAMPLE)
+  (tjhandle handle, const char *J_NULL_TERMINATED filename, int *width, int align, int *height,
    int *pixelFormat)
 {
   static const char FUNCTION_NAME[] =
@@ -454,7 +510,7 @@ DLLEXPORT _JSAMPLE *GET_NAME(tj3LoadImage, BITS_IN_JSAMPLE)
   _JSAMPLE *dstBuf = NULL;
   FILE *file = NULL;
 
-  GET_TJINSTANCE(handle, NULL)
+  GET_TJINSTANCE_NULLABLE(handle)
 
   if (!filename)
     THROW("Invalid argument");
@@ -472,7 +528,7 @@ DLLEXPORT _JSAMPLE *GET_NAME(tj3LoadImage, BITS_IN_JSAMPLE)
 bailout:
   if (file) fclose(file);
   if (retval < 0) { free(dstBuf);  dstBuf = NULL; }
-  return dstBuf;
+  TJ_RETURN_NULLABLE(GET_NAME(tj_buffer_return, BITS_IN_JSAMPLE)(dstBuf));
 
 #else /* BITS_IN_JSAMPLE != 16 || defined(C_LOSSLESS_SUPPORTED) */
 
@@ -482,7 +538,7 @@ bailout:
   _JSAMPLE *retval = NULL;
 
   GET_TJINSTANCE(handle, NULL)
-  SNPRINTF(this->errStr, JMSG_LENGTH_MAX, "%s(): %s", FUNCTION_NAME,
+  TJ_SNPRINTF(this->errStr, JMSG_LENGTH_MAX, "%s(): %s", FUNCTION_NAME,
            ERROR_MSG);
   this->isInstanceError = TRUE;
   this->jerr.warning = FALSE;
@@ -497,7 +553,8 @@ bailout:
 
 /* TurboJPEG 3.0+ */
 DLLEXPORT int GET_NAME(tj3SaveImage, BITS_IN_JSAMPLE)
-  (tjhandle handle, const char *filename, const _JSAMPLE *buffer, int width,
+  (tjhandle handle, const char *J_NULL_TERMINATED filename,
+   const _JSAMPLE *buffer, int width,
    int pitch, int height, int pixelFormat)
 {
   static const char FUNCTION_NAME[] =
@@ -506,12 +563,13 @@ DLLEXPORT int GET_NAME(tj3SaveImage, BITS_IN_JSAMPLE)
 
 #if BITS_IN_JSAMPLE != 16 || defined(D_LOSSLESS_SUPPORTED)
 
-  tjhandle handle2 = NULL;
+  tj_nullable_handle J_SINGLE handle2 = NULL;
   tjinstance *this2;
   j_decompress_ptr dinfo = NULL;
   djpeg_dest_ptr dst;
   FILE *file = NULL;
-  const char *ptr = NULL;
+  const char *J_NULL_TERMINATED ptr = NULL;
+  TJ_VIEW(const _JSAMPLE) buffer_view;
   boolean invert;
 
   GET_TJINSTANCE(handle, -1)
@@ -525,7 +583,7 @@ DLLEXPORT int GET_NAME(tj3SaveImage, BITS_IN_JSAMPLE)
      libjpeg state of the primary instance. */
   if ((handle2 = tj3Init(TJINIT_DECOMPRESS)) == NULL)
     return -1;
-  this2 = (tjinstance *)handle2;
+  this2 = tj_instance_cast(handle2);
   dinfo = &this2->dinfo;
 
 #ifdef _MSC_VER
@@ -565,11 +623,18 @@ DLLEXPORT int GET_NAME(tj3SaveImage, BITS_IN_JSAMPLE)
 
     if ((this->init & DECOMPRESS) && this->decompICCBuf &&
         this->decompICCSize) {
-      unsigned char *iccBuf = (unsigned char *)malloc(this->decompICCSize);
+      unsigned char *iccBuf = tj_bytes_cast(malloc(this->decompICCSize));
+      TJ_VIEW(unsigned char) icc_view;
+      TJ_VIEW(const unsigned char) icc_src_view;
 
       if (!iccBuf)
         THROW("Memory allocation failure");
-      memcpy(iccBuf, this->decompICCBuf, this->decompICCSize);
+      J_UNSAFE_BEGIN
+      icc_view = J_FORGE_BYTES(unsigned char *, iccBuf, this->decompICCSize);
+      icc_src_view = J_FORGE_BYTES(const unsigned char *, this->decompICCBuf,
+                                  this->decompICCSize);
+      J_UNSAFE_END;
+      memcpy(icc_view, icc_src_view, this->decompICCSize);
       (*dst->write_icc_profile) (dinfo, dst, iccBuf,
                                  (unsigned int)this->decompICCSize);
     }
@@ -586,26 +651,36 @@ DLLEXPORT int GET_NAME(tj3SaveImage, BITS_IN_JSAMPLE)
     invert = this->bottomUp;
   }
 
-  dinfo->mem->max_memory_to_use = (long)this->maxMemory * 1048576L;
+  tj_decompress_mem(dinfo)->max_memory_to_use = (long)this->maxMemory * 1048576L;
 
   dst->output_file = file;
   (*dst->start_output) (dinfo, dst);
-  (*dinfo->mem->realize_virt_arrays) ((j_common_ptr)dinfo);
+  (*tj_decompress_mem(dinfo)->realize_virt_arrays) (tj_common_decompress(dinfo));
 
   if (pitch == 0) pitch = width * tjPixelSize[pixelFormat];
   else if (pitch < width * tjPixelSize[pixelFormat])
     THROW("Invalid argument");
 
+  J_UNSAFE_BEGIN
+  buffer_view = J_FORGE_BIDI(const _JSAMPLE *, buffer,
+                             (size_t)height * (size_t)pitch);
+  J_UNSAFE_END;
+
   while (dinfo->output_scanline < dinfo->output_height) {
-    _JSAMPLE *rowptr;
+    int row_samples = width * tjPixelSize[pixelFormat];
+    int row = dinfo->output_scanline;
+    TJ_VIEW(_JSAMPLE) dst_row_view;
+    TJ_VIEW(const _JSAMPLE) src_row_view;
 
     if (invert)
-      rowptr =
-        (_JSAMPLE *)&buffer[(height - dinfo->output_scanline - 1) * pitch];
-    else
-      rowptr = (_JSAMPLE *)&buffer[dinfo->output_scanline * pitch];
-    memcpy(dst->_buffer[0], rowptr,
-           width * tjPixelSize[pixelFormat] * sizeof(_JSAMPLE));
+      row = height - dinfo->output_scanline - 1;
+    J_UNSAFE_BEGIN
+    dst_row_view = J_FORGE_BIDI(_JSAMPLE *, dst->_buffer[0],
+                                (size_t)row_samples);
+    src_row_view = J_FORGE_BIDI(const _JSAMPLE *, buffer_view + row * pitch,
+                                (size_t)row_samples);
+    J_UNSAFE_END;
+    memcpy(dst_row_view, src_row_view, (size_t)row_samples * sizeof(_JSAMPLE));
     (*dst->put_pixel_rows) (dinfo, dst, 1);
     dinfo->output_scanline++;
   }

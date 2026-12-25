@@ -21,6 +21,71 @@
 
 #ifdef C_LOSSLESS_SUPPORTED
 
+#ifdef __SAFE_C__
+typedef _JSAMPLE * __bidi_indexable jclossls_row_view;
+typedef JDIFF * __bidi_indexable jclossls_diff_view;
+#else
+typedef _JSAMPLE *jclossls_row_view;
+typedef JDIFF *jclossls_diff_view;
+#endif
+
+J_UNSAFE static INLINE j_common_ptr
+jclossls_common(j_compress_ptr cinfo)
+{
+  return (j_common_ptr)cinfo;
+}
+
+J_UNSAFE static INLINE lossless_comp_ptr
+jclossls_lossless(struct jpeg_forward_dct *p)
+{
+  return (lossless_comp_ptr)p;
+}
+
+J_UNSAFE static INLINE lossless_comp_ptr
+jclossls_lossless_from_void(void *p)
+{
+  return (lossless_comp_ptr)p;
+}
+
+/* Forge the caller's sample row for the width used by this routine. */
+J_UNSAFE static INLINE jclossls_row_view
+jclossls_row(_JSAMPROW p, size_t count)
+{
+  return J_FORGE_BIDI(_JSAMPLE *, p, count);
+}
+
+/* JDIFFROW is an API-owned unsafe-indexable borrow; forge its row extent
+ * before using checked indexing. */
+J_UNSAFE static INLINE jclossls_diff_view
+jclossls_diff(JDIFFROW p, size_t count)
+{
+  return J_FORGE_BIDI(JDIFF *, p, count);
+}
+
+#undef ERREXIT
+#define ERREXIT(cinfo, code) \
+  ((cinfo)->err->msg_code = (code), \
+   (*(cinfo)->err->error_exit) (jclossls_common(cinfo)))
+#undef ERREXIT1
+#define ERREXIT1(cinfo, code, p1) \
+  ((cinfo)->err->msg_code = (code), \
+   (cinfo)->err->msg_parm.i[0] = (p1), \
+   (*(cinfo)->err->error_exit) (jclossls_common(cinfo)))
+#undef ERREXIT2
+#define ERREXIT2(cinfo, code, p1, p2) \
+  ((cinfo)->err->msg_code = (code), \
+   (cinfo)->err->msg_parm.i[0] = (p1), \
+   (cinfo)->err->msg_parm.i[1] = (p2), \
+   (*(cinfo)->err->error_exit) (jclossls_common(cinfo)))
+#undef ERREXIT4
+#define ERREXIT4(cinfo, code, p1, p2, p3, p4) \
+  ((cinfo)->err->msg_code = (code), \
+   (cinfo)->err->msg_parm.i[0] = (p1), \
+   (cinfo)->err->msg_parm.i[1] = (p2), \
+   (cinfo)->err->msg_parm.i[2] = (p3), \
+   (cinfo)->err->msg_parm.i[3] = (p4), \
+   (*(cinfo)->err->error_exit) (jclossls_common(cinfo)))
+
 
 /************************** Sample differencing **************************/
 
@@ -44,7 +109,7 @@ LOCAL(void) reset_predictor(j_compress_ptr cinfo, int ci);
 #define INITIAL_PREDICTORx  (1 << (cinfo->data_precision - cinfo->Al - 1))
 
 /* Predictor for the first column of the remaining rows: Rb */
-#define INITIAL_PREDICTOR2  prev_row[0]
+#define INITIAL_PREDICTOR2  jclossls_row(prev_row, (size_t)width)[0]
 
 
 /*
@@ -57,17 +122,23 @@ LOCAL(void) reset_predictor(j_compress_ptr cinfo, int ci);
  */
 
 #define DIFFERENCE_1D(INITIAL_PREDICTOR) \
-  lossless_comp_ptr losslessc = (lossless_comp_ptr)cinfo->fdct; \
+  lossless_comp_ptr losslessc = jclossls_lossless(cinfo->fdct); \
   boolean restart = FALSE; \
   int samp, Ra; \
+  JDIMENSION pos; \
+  jclossls_row_view input_view; \
+  jclossls_diff_view diff_view; \
   \
-  samp = *input_buf++; \
-  *diff_buf++ = samp - INITIAL_PREDICTOR; \
+  if (width == 0) J_SAFE_ABORT(); \
+  input_view = jclossls_row(input_buf, (size_t)width); \
+  diff_view = jclossls_diff(diff_buf, (size_t)width); \
+  samp = input_view[0]; \
+  diff_view[0] = samp - INITIAL_PREDICTOR; \
   \
-  while (--width) { \
+  for (pos = 1; pos < width; pos++) { \
     Ra = samp; \
-    samp = *input_buf++; \
-    *diff_buf++ = samp - PREDICTOR1; \
+    samp = input_view[pos]; \
+    diff_view[pos] = samp - PREDICTOR1; \
   } \
   \
   /* Account for restart interval (no-op if not using restarts) */ \
@@ -92,19 +163,26 @@ LOCAL(void) reset_predictor(j_compress_ptr cinfo, int ci);
  */
 
 #define DIFFERENCE_2D(PREDICTOR) \
-  lossless_comp_ptr losslessc = (lossless_comp_ptr)cinfo->fdct; \
+  lossless_comp_ptr losslessc = jclossls_lossless(cinfo->fdct); \
   int samp, Ra, Rb, Rc; \
+  JDIMENSION pos; \
+  jclossls_row_view input_view, prev_view; \
+  jclossls_diff_view diff_view; \
   \
-  Rb = *prev_row++; \
-  samp = *input_buf++; \
-  *diff_buf++ = samp - PREDICTOR2; \
+  if (width == 0) J_SAFE_ABORT(); \
+  input_view = jclossls_row(input_buf, (size_t)width); \
+  prev_view = jclossls_row(prev_row, (size_t)width); \
+  diff_view = jclossls_diff(diff_buf, (size_t)width); \
+  Rb = prev_view[0]; \
+  samp = input_view[0]; \
+  diff_view[0] = samp - PREDICTOR2; \
   \
-  while (--width) { \
+  for (pos = 1; pos < width; pos++) { \
     Rc = Rb; \
-    Rb = *prev_row++; \
+    Rb = prev_view[pos]; \
     Ra = samp; \
-    samp = *input_buf++; \
-    *diff_buf++ = samp - PREDICTOR; \
+    samp = input_view[pos]; \
+    diff_view[pos] = samp - PREDICTOR; \
   } \
   \
   /* Account for restart interval (no-op if not using restarts) */ \
@@ -242,7 +320,7 @@ jpeg_difference_first_row(j_compress_ptr cinfo, int ci,
 LOCAL(void)
 reset_predictor(j_compress_ptr cinfo, int ci)
 {
-  lossless_comp_ptr losslessc = (lossless_comp_ptr)cinfo->fdct;
+  lossless_comp_ptr losslessc = jclossls_lossless(cinfo->fdct);
 
   /* Initialize restart counter */
   losslessc->restart_rows_to_go[ci] =
@@ -259,9 +337,15 @@ METHODDEF(void)
 simple_downscale(j_compress_ptr cinfo,
                  _JSAMPROW input_buf, _JSAMPROW output_buf, JDIMENSION width)
 {
-  do {
-    *output_buf++ = (_JSAMPLE)RIGHT_SHIFT(*input_buf++, cinfo->Al);
-  } while (--width);
+  jclossls_row_view input_view, output_view;
+  JDIMENSION pos;
+
+  if (width == 0)
+    J_SAFE_ABORT();
+  input_view = jclossls_row(input_buf, (size_t)width);
+  output_view = jclossls_row(output_buf, (size_t)width);
+  for (pos = 0; pos < width; pos++)
+    output_view[pos] = (_JSAMPLE)RIGHT_SHIFT(input_view[pos], cinfo->Al);
 }
 
 
@@ -269,7 +353,9 @@ METHODDEF(void)
 noscale(j_compress_ptr cinfo,
         _JSAMPROW input_buf, _JSAMPROW output_buf, JDIMENSION width)
 {
-  memcpy(output_buf, input_buf, width * sizeof(_JSAMPLE));
+  jclossls_row_view input_view = jclossls_row(input_buf, (size_t)width);
+  jclossls_row_view output_view = jclossls_row(output_buf, (size_t)width);
+  memcpy(output_view, input_view, width * sizeof(_JSAMPLE));
 }
 
 
@@ -280,7 +366,7 @@ noscale(j_compress_ptr cinfo,
 METHODDEF(void)
 start_pass_lossless(j_compress_ptr cinfo)
 {
-  lossless_comp_ptr losslessc = (lossless_comp_ptr)cinfo->fdct;
+  lossless_comp_ptr losslessc = jclossls_lossless(cinfo->fdct);
   int ci;
 
   /* Set scaler function based on Pt */
@@ -320,10 +406,12 @@ _jinit_lossless_compressor(j_compress_ptr cinfo)
     ERREXIT1(cinfo, JERR_BAD_PRECISION, cinfo->data_precision);
 
   /* Create subobject in permanent pool */
-  losslessc = (lossless_comp_ptr)
-    (*cinfo->mem->alloc_small) ((j_common_ptr)cinfo, JPOOL_PERMANENT,
-                                sizeof(jpeg_lossless_compressor));
-  cinfo->fdct = (struct jpeg_forward_dct *)losslessc;
+  if (cinfo->mem == NULL)
+    J_SAFE_ABORT();
+  losslessc = jclossls_lossless_from_void
+    ((*cinfo->mem->alloc_small) (jclossls_common(cinfo), JPOOL_PERMANENT,
+                                 sizeof(jpeg_lossless_compressor)));
+  cinfo->fdct = &losslessc->pub;
   losslessc->pub.start_pass = start_pass_lossless;
 }
 

@@ -19,6 +19,52 @@
 #include "jerror.h"
 
 
+#ifdef __SAFE_C__
+#define JDIC_DATA_VIEW JOCTET * __bidi_indexable
+#else
+#define JDIC_DATA_VIEW JOCTET *
+#endif
+
+/* The common record is the ABI prefix of jpeg_decompress_struct. */
+J_UNSAFE static INLINE j_common_ptr
+jdicc_common(j_decompress_ptr cinfo)
+{
+  return (j_common_ptr)cinfo;
+}
+
+#undef ERREXIT
+#define ERREXIT(cinfo, code) \
+  ((cinfo)->err->msg_code = (code), \
+   (*(cinfo)->err->error_exit) (jdicc_common(cinfo)))
+#undef ERREXIT1
+#define ERREXIT1(cinfo, code, p1) \
+  ((cinfo)->err->msg_code = (code), \
+   (cinfo)->err->msg_parm.i[0] = (p1), \
+   (*(cinfo)->err->error_exit) (jdicc_common(cinfo)))
+#undef WARNMS
+#define WARNMS(cinfo, code) \
+  ((cinfo)->err->msg_code = (code), \
+   (*(cinfo)->err->emit_message) (jdicc_common(cinfo), -1))
+
+/* Saved marker data has marker->data_length bytes; reassembly buffers use
+ * their malloc'd length.  Keep public cursors plain and forge per use.
+ */
+J_UNSAFE static INLINE JDIC_DATA_VIEW
+jdicc_data_view(JOCTET *p, size_t count)
+{
+  if (p == NULL)
+    J_SAFE_ABORT();
+  return J_FORGE_BYTES(JOCTET *, p, count);
+}
+
+static INLINE JDIC_DATA_VIEW
+jdicc_marker_view(jpeg_saved_marker_ptr marker)
+{
+  if (marker == NULL)
+    J_SAFE_ABORT();
+  return jdicc_data_view(marker->data, marker->data_length);
+}
+
 #define ICC_MARKER  (JPEG_APP0 + 2)     /* JPEG marker code for ICC */
 #define ICC_OVERHEAD_LEN  14            /* size of non-profile data in APP2 */
 
@@ -30,22 +76,25 @@
 LOCAL(boolean)
 marker_is_icc(jpeg_saved_marker_ptr marker)
 {
-  return
-    marker->marker == ICC_MARKER &&
-    marker->data_length >= ICC_OVERHEAD_LEN &&
-    /* verify the identifying string */
-    marker->data[0] == 0x49 &&
-    marker->data[1] == 0x43 &&
-    marker->data[2] == 0x43 &&
-    marker->data[3] == 0x5F &&
-    marker->data[4] == 0x50 &&
-    marker->data[5] == 0x52 &&
-    marker->data[6] == 0x4F &&
-    marker->data[7] == 0x46 &&
-    marker->data[8] == 0x49 &&
-    marker->data[9] == 0x4C &&
-    marker->data[10] == 0x45 &&
-    marker->data[11] == 0x0;
+  JDIC_DATA_VIEW data;
+
+  if (marker->marker != ICC_MARKER ||
+      marker->data_length < ICC_OVERHEAD_LEN)
+    return FALSE;
+  data = jdicc_marker_view(marker);
+  /* verify the identifying string */
+  return data[0] == 0x49 &&
+         data[1] == 0x43 &&
+         data[2] == 0x43 &&
+         data[3] == 0x5F &&
+         data[4] == 0x50 &&
+         data[5] == 0x52 &&
+         data[6] == 0x4F &&
+         data[7] == 0x46 &&
+         data[8] == 0x49 &&
+         data[9] == 0x4C &&
+         data[10] == 0x45 &&
+         data[11] == 0x0;
 }
 
 
@@ -67,23 +116,30 @@ marker_is_icc(jpeg_saved_marker_ptr marker)
  */
 
 GLOBAL(boolean)
-jpeg_read_icc_profile(j_decompress_ptr cinfo, JOCTET **icc_data_ptr,
-                      unsigned int *icc_data_len)
+jpeg_read_icc_profile(j_decompress_ptr cinfo,
+                      JOCTET *J_NULLABLE *J_NULLABLE icc_data_ptr,
+                      unsigned int *J_NULLABLE icc_data_len)
 {
   jpeg_saved_marker_ptr marker;
   int num_markers = 0;
   int seq_no;
   JOCTET *icc_data;
+  JDIC_DATA_VIEW icc_data_view;
+  JDIC_DATA_VIEW marker_data;
   unsigned int total_length;
 #define MAX_SEQ_NO  255         /* sufficient since marker numbers are bytes */
   char marker_present[MAX_SEQ_NO + 1];      /* 1 if marker found */
   unsigned int data_length[MAX_SEQ_NO + 1]; /* size of profile data in marker */
   unsigned int data_offset[MAX_SEQ_NO + 1]; /* offset for data in marker */
 
-  if (icc_data_ptr == NULL || icc_data_len == NULL)
+  if (icc_data_ptr == NULL || icc_data_len == NULL) {
     ERREXIT(cinfo, JERR_BUFFER_SIZE);
-  if (cinfo->global_state < DSTATE_READY)
+    J_SAFE_ABORT();
+  }
+  if (cinfo->global_state < DSTATE_READY) {
     ERREXIT1(cinfo, JERR_BAD_STATE, cinfo->global_state);
+    J_SAFE_ABORT();
+  }
 
   *icc_data_ptr = NULL;         /* avoid confusion if FALSE return */
   *icc_data_len = 0;
@@ -97,13 +153,14 @@ jpeg_read_icc_profile(j_decompress_ptr cinfo, JOCTET **icc_data_ptr,
 
   for (marker = cinfo->marker_list; marker != NULL; marker = marker->next) {
     if (marker_is_icc(marker)) {
+      marker_data = jdicc_marker_view(marker);
       if (num_markers == 0)
-        num_markers = marker->data[13];
-      else if (num_markers != marker->data[13]) {
+        num_markers = marker_data[13];
+      else if (num_markers != marker_data[13]) {
         WARNMS(cinfo, JWRN_BOGUS_ICC);  /* inconsistent num_markers fields */
         return FALSE;
       }
-      seq_no = marker->data[12];
+      seq_no = marker_data[12];
       if (seq_no <= 0 || seq_no > num_markers) {
         WARNMS(cinfo, JWRN_BOGUS_ICC);  /* bogus sequence number */
         return FALSE;
@@ -141,18 +198,22 @@ jpeg_read_icc_profile(j_decompress_ptr cinfo, JOCTET **icc_data_ptr,
 
   /* Allocate space for assembled data */
   icc_data = (JOCTET *)malloc(total_length * sizeof(JOCTET));
-  if (icc_data == NULL)
+  if (icc_data == NULL) {
     ERREXIT1(cinfo, JERR_OUT_OF_MEMORY, 11);  /* oops, out of memory */
+    J_SAFE_ABORT();
+  }
+  icc_data_view = jdicc_data_view(icc_data, total_length);
 
   /* and fill it in */
   for (marker = cinfo->marker_list; marker != NULL; marker = marker->next) {
     if (marker_is_icc(marker)) {
-      JOCTET FAR *src_ptr;
-      JOCTET *dst_ptr;
+      JDIC_DATA_VIEW src_ptr;
+      JDIC_DATA_VIEW dst_ptr;
       unsigned int length;
-      seq_no = marker->data[12];
-      dst_ptr = icc_data + data_offset[seq_no];
-      src_ptr = marker->data + ICC_OVERHEAD_LEN;
+      marker_data = jdicc_marker_view(marker);
+      seq_no = marker_data[12];
+      dst_ptr = icc_data_view + data_offset[seq_no];
+      src_ptr = marker_data + ICC_OVERHEAD_LEN;
       length = data_length[seq_no];
       while (length--) {
         *dst_ptr++ = *src_ptr++;

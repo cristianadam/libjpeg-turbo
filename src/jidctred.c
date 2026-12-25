@@ -133,6 +133,48 @@
   (((ISLOW_MULT_TYPE)(coef)) * (quantval) * scaling_factor)
 #endif
 
+#ifdef __SAFE_C__
+typedef ISLOW_MULT_TYPE * __bidi_indexable jidctred_quant_view;
+typedef _JSAMPLE * __bidi_indexable jidctred_range_view;
+#else
+typedef ISLOW_MULT_TYPE *jidctred_quant_view;
+typedef _JSAMPLE *jidctred_range_view;
+#endif
+
+/* dct_table is a component-owned array of 64 ISLOW_MULT_TYPE entries.  The
+ * void* cast is confined to this helper and forges no pointer by itself. */
+J_UNSAFE static INLINE jidctred_quant_view
+jidctred_quant_table(void *p)
+{
+  if (p == NULL)
+    J_SAFE_ABORT();
+#ifdef __SAFE_C__
+  void * __bidi_indexable view;
+  view = J_FORGE_BYTES(void *, p, DCTSIZE2 * sizeof(ISLOW_MULT_TYPE));
+  return (jidctred_quant_view)view;
+#else
+  return (ISLOW_MULT_TYPE *)p;
+#endif
+}
+
+/* Recover the library-owned range-table base through its public pointer and
+ * forge the remaining table in _JSAMPLE units for checked IDCT lookups. */
+J_UNSAFE static INLINE jidctred_range_view
+jidctred_range_table(j_decompress_ptr cinfo)
+{
+  if (cinfo->sample_range_limit == NULL)
+    J_SAFE_ABORT();
+#ifdef __SAFE_C__
+  _JSAMPLE *base;
+  base = J_FORGE_SINGLE(_JSAMPLE *,
+      (void *)(intptr_t)cinfo->sample_range_limit);
+  return J_FORGE_BYTES(_JSAMPLE *, base,
+      (4 * (_MAXJSAMPLE + 1) + _CENTERJSAMPLE) * sizeof(_JSAMPLE));
+#else
+  return (_JSAMPLE *)cinfo->sample_range_limit;
+#endif
+}
+
 
 /*
  * Perform dequantization and inverse DCT on one block of coefficients,
@@ -146,11 +188,23 @@ _jpeg_idct_4x4(j_decompress_ptr cinfo, jpeg_component_info *compptr,
 {
   JLONG tmp0, tmp2, tmp10, tmp12;
   JLONG z1, z2, z3, z4;
+#ifdef __SAFE_C__
+  JCOEF * __bidi_indexable inptr;
+  ISLOW_MULT_TYPE * __bidi_indexable quantptr;
+  int * __bidi_indexable wsptr;
+  _JSAMPROW * __bidi_indexable output_view;
+  _JSAMPLE * __bidi_indexable outview;
+  _JSAMPLE * __bidi_indexable outptr;
+  _JSAMPLE * __bidi_indexable range_limit;
+#else
   JCOEFPTR inptr;
   ISLOW_MULT_TYPE *quantptr;
   int *wsptr;
+  _JSAMPROW *output_view;
   _JSAMPROW outptr;
+  _JSAMPLE *outview;
   _JSAMPLE *range_limit = IDCT_range_limit(cinfo);
+#endif
   int ctr;
   int workspace[DCTSIZE * 4];   /* buffers data between passes */
   SHIFT_TEMPS
@@ -158,9 +212,16 @@ _jpeg_idct_4x4(j_decompress_ptr cinfo, jpeg_component_info *compptr,
 
   /* Pass 1: process columns from input, store into work array. */
 
-  inptr = coef_block;
-  quantptr = (ISLOW_MULT_TYPE *)compptr->dct_table;
-  wsptr = workspace;
+  /* The API supplies a 64-coefficient block and a 64-entry quantizer.
+   * The range table has four post-IDCT segments after this pointer. */
+  quantptr = jidctred_quant_table(compptr->dct_table);
+  range_limit = jidctred_range_table(cinfo);
+  range_limit += _CENTERJSAMPLE;
+  J_UNSAFE_BEGIN
+  inptr = J_FORGE_BYTES(JCOEF *, coef_block, DCTSIZE2 * sizeof(JCOEF));
+  output_view = J_FORGE_BYTES(_JSAMPROW *, output_buf, 4 * sizeof(_JSAMPROW));
+  wsptr = J_FORGE_BYTES(int *, workspace, sizeof(workspace));
+  J_UNSAFE_END;
   for (ctr = DCTSIZE; ctr > 0; inptr++, quantptr++, wsptr++, ctr--) {
     /* Don't bother to process column 4, because second pass won't use it */
     if (ctr == DCTSIZE - 4)
@@ -224,9 +285,15 @@ _jpeg_idct_4x4(j_decompress_ptr cinfo, jpeg_component_info *compptr,
 
   /* Pass 2: process 4 rows from work array, store into output array. */
 
-  wsptr = workspace;
+  J_UNSAFE_BEGIN
+  wsptr = J_FORGE_BYTES(int *, workspace, sizeof(workspace));
+  J_UNSAFE_END;
   for (ctr = 0; ctr < 4; ctr++) {
-    outptr = output_buf[ctr] + output_col;
+    J_UNSAFE_BEGIN
+    outview = J_FORGE_BYTES(_JSAMPLE *, output_view[ctr],
+                           (output_col + 4) * sizeof(_JSAMPLE));
+    J_UNSAFE_END;
+    outptr = outview + output_col;
     /* It's not clear whether a zero row test is worthwhile here ... */
 
 #ifndef NO_ZERO_ROW_TEST
@@ -304,11 +371,23 @@ _jpeg_idct_2x2(j_decompress_ptr cinfo, jpeg_component_info *compptr,
                JDIMENSION output_col)
 {
   JLONG tmp0, tmp10, z1;
+#ifdef __SAFE_C__
+  JCOEF * __bidi_indexable inptr;
+  ISLOW_MULT_TYPE * __bidi_indexable quantptr;
+  int * __bidi_indexable wsptr;
+  _JSAMPROW * __bidi_indexable output_view;
+  _JSAMPLE * __bidi_indexable outview;
+  _JSAMPLE * __bidi_indexable outptr;
+  _JSAMPLE * __bidi_indexable range_limit;
+#else
   JCOEFPTR inptr;
   ISLOW_MULT_TYPE *quantptr;
   int *wsptr;
+  _JSAMPROW *output_view;
   _JSAMPROW outptr;
+  _JSAMPLE *outview;
   _JSAMPLE *range_limit = IDCT_range_limit(cinfo);
+#endif
   int ctr;
   int workspace[DCTSIZE * 2];   /* buffers data between passes */
   SHIFT_TEMPS
@@ -316,9 +395,14 @@ _jpeg_idct_2x2(j_decompress_ptr cinfo, jpeg_component_info *compptr,
 
   /* Pass 1: process columns from input, store into work array. */
 
-  inptr = coef_block;
-  quantptr = (ISLOW_MULT_TYPE *)compptr->dct_table;
-  wsptr = workspace;
+  quantptr = jidctred_quant_table(compptr->dct_table);
+  range_limit = jidctred_range_table(cinfo);
+  range_limit += _CENTERJSAMPLE;
+  J_UNSAFE_BEGIN
+  inptr = J_FORGE_BYTES(JCOEF *, coef_block, DCTSIZE2 * sizeof(JCOEF));
+  output_view = J_FORGE_BYTES(_JSAMPROW *, output_buf, 2 * sizeof(_JSAMPROW));
+  wsptr = J_FORGE_BYTES(int *, workspace, sizeof(workspace));
+  J_UNSAFE_END;
   for (ctr = DCTSIZE; ctr > 0; inptr++, quantptr++, wsptr++, ctr--) {
     /* Don't bother to process columns 2,4,6 */
     if (ctr == DCTSIZE - 2 || ctr == DCTSIZE - 4 || ctr == DCTSIZE - 6)
@@ -361,9 +445,15 @@ _jpeg_idct_2x2(j_decompress_ptr cinfo, jpeg_component_info *compptr,
 
   /* Pass 2: process 2 rows from work array, store into output array. */
 
-  wsptr = workspace;
+  J_UNSAFE_BEGIN
+  wsptr = J_FORGE_BYTES(int *, workspace, sizeof(workspace));
+  J_UNSAFE_END;
   for (ctr = 0; ctr < 2; ctr++) {
-    outptr = output_buf[ctr] + output_col;
+    J_UNSAFE_BEGIN
+    outview = J_FORGE_BYTES(_JSAMPLE *, output_view[ctr],
+                           (output_col + 2) * sizeof(_JSAMPLE));
+    J_UNSAFE_END;
+    outptr = outview + output_col;
     /* It's not clear whether a zero row test is worthwhile here ... */
 
 #ifndef NO_ZERO_ROW_TEST
@@ -416,19 +506,35 @@ _jpeg_idct_1x1(j_decompress_ptr cinfo, jpeg_component_info *compptr,
                JDIMENSION output_col)
 {
   int dcval;
+#ifdef __SAFE_C__
+  ISLOW_MULT_TYPE * __bidi_indexable quantptr;
+  _JSAMPLE * __bidi_indexable outview;
+  _JSAMPLE * __bidi_indexable outptr;
+  _JSAMPLE * __bidi_indexable range_limit;
+#else
   ISLOW_MULT_TYPE *quantptr;
+  _JSAMPLE *outview;
+  _JSAMPLE *outptr;
   _JSAMPLE *range_limit = IDCT_range_limit(cinfo);
+#endif
   SHIFT_TEMPS
   SCALING_FACTOR
 
   /* We hardly need an inverse DCT routine for this: just take the
    * average sample value, which is one-eighth of the DC coefficient.
    */
-  quantptr = (ISLOW_MULT_TYPE *)compptr->dct_table;
+  quantptr = jidctred_quant_table(compptr->dct_table);
+  range_limit = jidctred_range_table(cinfo);
+  range_limit += _CENTERJSAMPLE;
+  J_UNSAFE_BEGIN
+  outview = J_FORGE_BYTES(_JSAMPLE *, output_buf[0],
+                         (output_col + 1) * sizeof(_JSAMPLE));
+  J_UNSAFE_END;
+  outptr = outview + output_col;
   dcval = DEQUANTIZE(coef_block[0], quantptr[0]);
   dcval = (int)DESCALE((JLONG)dcval, 3);
 
-  output_buf[0][output_col] = range_limit[dcval & RANGE_MASK];
+  outptr[0] = range_limit[dcval & RANGE_MASK];
 }
 
 #endif /* IDCT_SCALING_SUPPORTED */

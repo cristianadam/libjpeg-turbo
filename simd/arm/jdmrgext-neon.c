@@ -58,22 +58,25 @@
 /* Upsample and color convert for the case of 2:1 horizontal and 1:1 vertical.
  */
 
-HIDDEN void
+HIDDEN J_SIMD_UNSAFE void
 jsimd_h2v1_merged_upsample_neon(JDIMENSION output_width, JSAMPIMAGE input_buf,
                                 JDIMENSION in_row_group_ctr,
                                 JSAMPARRAY output_buf)
 {
-  JSAMPROW outptr;
+  /* The caller supplies three input planes and one output row. */
+  jsimd_image input = (jsimd_image)(void *)input_buf;
+  jsimd_rows output = (jsimd_rows)(void *)output_buf;
+  jsimd_row outptr;
   /* Pointers to Y, Cb, and Cr data */
-  JSAMPROW inptr0, inptr1, inptr2;
+  jsimd_row inptr0, inptr1, inptr2;
 
   const int16x4_t consts = vld1_s16(jsimd_ycc_rgb_convert_neon_consts);
   const int16x8_t neg_128 = vdupq_n_s16(-128);
 
-  inptr0 = input_buf[0][in_row_group_ctr];
-  inptr1 = input_buf[1][in_row_group_ctr];
-  inptr2 = input_buf[2][in_row_group_ctr];
-  outptr = output_buf[0];
+  inptr0 = input[0][in_row_group_ctr];
+  inptr1 = input[1][in_row_group_ctr];
+  inptr2 = input[2][in_row_group_ctr];
+  outptr = output[0];
 
   int cols_remaining = output_width;
   for (; cols_remaining >= 16; cols_remaining -= 16) {
@@ -342,24 +345,27 @@ jsimd_h2v1_merged_upsample_neon(JDIMENSION output_width, JSAMPIMAGE input_buf,
  * access.
  */
 
-HIDDEN void
+HIDDEN J_SIMD_UNSAFE void
 jsimd_h2v2_merged_upsample_neon(JDIMENSION output_width, JSAMPIMAGE input_buf,
                                 JDIMENSION in_row_group_ctr,
                                 JSAMPARRAY output_buf)
 {
-  JSAMPROW outptr0, outptr1;
+  /* Two Y rows and two output rows are required by the vertical kernel. */
+  jsimd_image input = (jsimd_image)(void *)input_buf;
+  jsimd_rows output = (jsimd_rows)(void *)output_buf;
+  jsimd_row outptr0, outptr1;
   /* Pointers to Y (both rows), Cb, and Cr data */
-  JSAMPROW inptr0_0, inptr0_1, inptr1, inptr2;
+  jsimd_row inptr0_0, inptr0_1, inptr1, inptr2;
 
   const int16x4_t consts = vld1_s16(jsimd_ycc_rgb_convert_neon_consts);
   const int16x8_t neg_128 = vdupq_n_s16(-128);
 
-  inptr0_0 = input_buf[0][in_row_group_ctr * 2];
-  inptr0_1 = input_buf[0][in_row_group_ctr * 2 + 1];
-  inptr1 = input_buf[1][in_row_group_ctr];
-  inptr2 = input_buf[2][in_row_group_ctr];
-  outptr0 = output_buf[0];
-  outptr1 = output_buf[1];
+  inptr0_0 = input[0][in_row_group_ctr * 2];
+  inptr0_1 = input[0][in_row_group_ctr * 2 + 1];
+  inptr1 = input[1][in_row_group_ctr];
+  inptr2 = input[2][in_row_group_ctr];
+  outptr0 = output[0];
+  outptr1 = output[1];
 
   int cols_remaining = output_width;
   for (; cols_remaining >= 16; cols_remaining -= 16) {

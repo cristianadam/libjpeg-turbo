@@ -17,7 +17,195 @@
  */
 
 #include "jinclude.h"
-#include "jdmainct.h"
+#define JPEG_INTERNALS
+#include "jpeglib.h"
+#include "jpegapicomp.h"
+#include "jsamplecomp.h"
+#include <stdint.h>
+
+/* Private layout and context states are kept local while the header's static
+ * pointer-list helper is replaced with bounded Safe C code below. */
+typedef struct {
+  struct jpeg_d_main_controller pub;
+  _JSAMPARRAY buffer[MAX_COMPONENTS];
+  boolean buffer_full;
+  JDIMENSION rowgroup_ctr;
+  _JSAMPIMAGE xbuffer[2];
+  int whichptr;
+  int context_state;
+  JDIMENSION rowgroups_avail;
+  JDIMENSION iMCU_row_ctr;
+} my_main_controller;
+
+typedef my_main_controller *my_main_ptr;
+
+#define CTX_PREPARE_FOR_IMCU    0
+#define CTX_PROCESS_IMCU        1
+#define CTX_POSTPONED_ROW       2
+
+/* The common record is the ABI prefix of jpeg_decompress_struct. */
+J_UNSAFE static INLINE j_common_ptr
+jdmainct_common(j_decompress_ptr cinfo)
+{
+  return (j_common_ptr)cinfo;
+}
+
+/* Private and public main controllers share an ABI prefix. */
+J_UNSAFE static INLINE my_main_ptr
+jdmainct_main(struct jpeg_d_main_controller *p)
+{
+  return (my_main_ptr)p;
+}
+
+J_UNSAFE static INLINE my_main_ptr
+jdmainct_main_from_void(void *p)
+{
+  return (my_main_ptr)p;
+}
+
+static INLINE struct jpeg_memory_mgr *
+jdmainct_mem(j_decompress_ptr cinfo)
+{
+  if (cinfo->mem == NULL)
+    J_SAFE_ABORT();
+  return cinfo->mem;
+}
+
+#ifdef __SAFE_C__
+typedef jpeg_component_info * __bidi_indexable jdmainct_component_view;
+typedef _JSAMPROW * __bidi_indexable jdmainct_row_view;
+typedef _JSAMPARRAY * __bidi_indexable jdmainct_image_view;
+#else
+typedef jpeg_component_info *jdmainct_component_view;
+typedef _JSAMPROW *jdmainct_row_view;
+typedef _JSAMPARRAY *jdmainct_image_view;
+#endif
+
+J_UNSAFE static INLINE jdmainct_component_view
+jdmainct_components(j_decompress_ptr cinfo)
+{
+  if (cinfo->comp_info == NULL || cinfo->num_components <= 0)
+    J_SAFE_ABORT();
+  return J_FORGE_BIDI(jpeg_component_info *, cinfo->comp_info,
+                      (size_t)cinfo->num_components);
+}
+
+/* Stored funny-pointer cursors are plain API pointers and do not retain their
+ * allocation bounds.  This allocation-time helper trusts the layout established
+ * by alloc_funny_pointers; ordinary pointer arithmetic cannot express that
+ * boundary in Safe C. */
+J_UNSAFE static INLINE _JSAMPARRAY
+jdmainct_offset_rows(_JSAMPARRAY p, int offset)
+{
+  uintptr_t address = (uintptr_t)p;
+  return J_FORGE_SINGLE(_JSAMPARRAY,
+                        (void *)(address + (uintptr_t)offset * sizeof(_JSAMPROW)));
+}
+
+static INLINE _JSAMPIMAGE
+jdmainct_ximage(my_main_ptr main_ptr, int which)
+{
+  return which == 0 ? main_ptr->xbuffer[0] : main_ptr->xbuffer[1];
+}
+
+J_UNSAFE static INLINE _JSAMPARRAY
+jdmainct_xbuf_get(my_main_ptr main_ptr, int which, int ci, int components)
+{
+  _JSAMPIMAGE image = jdmainct_ximage(main_ptr, which);
+  jdmainct_image_view images;
+  if (image == NULL)
+    J_SAFE_ABORT();
+  images = J_FORGE_BIDI(_JSAMPARRAY *, image, (size_t)components);
+  return images[ci];
+}
+
+J_UNSAFE static INLINE void
+jdmainct_xbuf_set(my_main_ptr main_ptr, int which, int ci, int components,
+                  _JSAMPARRAY p)
+{
+  _JSAMPIMAGE image = jdmainct_ximage(main_ptr, which);
+  jdmainct_image_view images;
+  if (image == NULL)
+    J_SAFE_ABORT();
+  images = J_FORGE_BIDI(_JSAMPARRAY *, image, (size_t)components);
+  images[ci] = p;
+}
+
+J_UNSAFE static INLINE jdmainct_row_view
+jdmainct_rows(_JSAMPARRAY p, size_t count)
+{
+  return J_FORGE_BIDI(_JSAMPROW *, p, count);
+}
+
+J_UNSAFE static INLINE jdmainct_image_view
+jdmainct_images(_JSAMPIMAGE p, size_t count)
+{
+  return J_FORGE_BIDI(_JSAMPARRAY *, p, count);
+}
+
+J_UNSAFE static INLINE _JSAMPIMAGE
+jdmainct_image_at(jdmainct_image_view p, size_t index)
+{
+  return &p[index];
+}
+
+/* Recover one funny-pointer list and forge exactly its rgroup*(M+4) slots.
+ * The allocator reserves two such lists and exposes a cursor rgroup rows into
+ * each list for negative context indices.  The stored cursor has no bounds, so
+ * the allocation-time layout is the trust boundary for recovering its base. */
+J_UNSAFE static INLINE jdmainct_row_view
+jdmainct_xbuf_view(my_main_ptr main_ptr, int which, int ci, int components,
+                   int rgroup, int M)
+{
+  _JSAMPARRAY p = jdmainct_xbuf_get(main_ptr, which, ci, components);
+  uintptr_t address;
+  if (p == NULL)
+    J_SAFE_ABORT();
+  address = (uintptr_t)p - (uintptr_t)rgroup * sizeof(_JSAMPROW);
+  return J_FORGE_BIDI(_JSAMPROW *, (void *)address,
+                      (size_t)(rgroup * (M + 4)));
+}
+
+/* The allocator returns a row-pointer array with the requested row count. */
+J_UNSAFE static INLINE _JSAMPARRAY
+jdmainct_sarray_from_void(void *p, size_t count)
+{
+#ifdef __SAFE_C__
+  void * __bidi_indexable view;
+#else
+  void *view;
+#endif
+  view = J_FORGE_BYTES(void *, (void *)p, count * sizeof(_JSAMPROW));
+  return (_JSAMPARRAY)view;
+}
+
+J_UNSAFE static INLINE _JSAMPIMAGE
+jdmainct_simage_from_void(void *p, size_t count)
+{
+#ifdef __SAFE_C__
+  void * __bidi_indexable view;
+#else
+  void *view;
+#endif
+  view = J_FORGE_BYTES(void *, p, count * sizeof(_JSAMPARRAY));
+  return (_JSAMPIMAGE)view;
+}
+
+J_UNSAFE static INLINE _JSAMPARRAY
+jdmainct_sarray_from_sarray(JSAMPARRAY p, size_t count)
+{
+  return J_FORGE_BIDI(_JSAMPROW *, p, count);
+}
+
+#undef ERREXIT
+#define ERREXIT(cinfo, code) \
+  ((cinfo)->err->msg_code = (code), \
+   (*(cinfo)->err->error_exit) (jdmainct_common(cinfo)))
+#undef ERREXIT1
+#define ERREXIT1(cinfo, code, p1) \
+  ((cinfo)->err->msg_code = (code), \
+   (cinfo)->err->msg_parm.i[0] = (p1), \
+   (*(cinfo)->err->error_exit) (jdmainct_common(cinfo)))
 
 
 #if BITS_IN_JSAMPLE != 16 || defined(D_LOSSLESS_SUPPORTED)
@@ -114,6 +302,36 @@
  */
 
 
+#if BITS_IN_JSAMPLE != 16 || defined(D_LOSSLESS_SUPPORTED)
+LOCAL(void)
+set_wraparound_pointers(j_decompress_ptr cinfo)
+{
+  my_main_ptr main_ptr = jdmainct_main(cinfo->main);
+  int ci, i, rgroup;
+  int M = cinfo->_min_DCT_scaled_size;
+  jpeg_component_info *compptr;
+  jdmainct_component_view components;
+  jdmainct_row_view xbuf0, xbuf1;
+
+  components = jdmainct_components(cinfo);
+  for (ci = 0; ci < cinfo->num_components; ci++) {
+    compptr = &components[ci];
+    rgroup = (compptr->v_samp_factor * compptr->_DCT_scaled_size) /
+      cinfo->_min_DCT_scaled_size;
+    xbuf0 = jdmainct_xbuf_view(main_ptr, 0, ci, cinfo->num_components,
+                               rgroup, M);
+    xbuf1 = jdmainct_xbuf_view(main_ptr, 1, ci, cinfo->num_components,
+                               rgroup, M);
+    for (i = 0; i < rgroup; i++) {
+      xbuf0[i] = xbuf0[rgroup * (M + 2) + i];
+      xbuf1[i] = xbuf1[rgroup * (M + 2) + i];
+      xbuf0[rgroup * (M + 3) + i] = xbuf0[i + rgroup];
+      xbuf1[rgroup * (M + 3) + i] = xbuf1[i + rgroup];
+    }
+  }
+}
+#endif
+
 /* Forward declarations */
 METHODDEF(void) process_data_simple_main(j_decompress_ptr cinfo,
                                          _JSAMPARRAY output_buf,
@@ -137,35 +355,40 @@ alloc_funny_pointers(j_decompress_ptr cinfo)
  * This is done only once, not once per pass.
  */
 {
-  my_main_ptr main_ptr = (my_main_ptr)cinfo->main;
+  my_main_ptr main_ptr = jdmainct_main(cinfo->main);
   int ci, rgroup;
   int M = cinfo->_min_DCT_scaled_size;
   jpeg_component_info *compptr;
   _JSAMPARRAY xbuf;
+  jdmainct_component_view components;
+  jdmainct_image_view top;
 
   /* Get top-level space for component array pointers.
    * We alloc both arrays with one call to save a few cycles.
    */
-  main_ptr->xbuffer[0] = (_JSAMPIMAGE)
-    (*cinfo->mem->alloc_small) ((j_common_ptr)cinfo, JPOOL_IMAGE,
-                                cinfo->num_components * 2 *
-                                sizeof(_JSAMPARRAY));
-  main_ptr->xbuffer[1] = main_ptr->xbuffer[0] + cinfo->num_components;
+  main_ptr->xbuffer[0] = jdmainct_simage_from_void
+    ((*jdmainct_mem(cinfo)->alloc_small) (jdmainct_common(cinfo), JPOOL_IMAGE,
+                           cinfo->num_components * 2 * sizeof(_JSAMPARRAY)),
+     (size_t)cinfo->num_components * 2);
+  top = jdmainct_images(main_ptr->xbuffer[0], (size_t)cinfo->num_components * 2);
+  main_ptr->xbuffer[1] = jdmainct_image_at(top, (size_t)cinfo->num_components);
+  components = jdmainct_components(cinfo);
 
-  for (ci = 0, compptr = cinfo->comp_info; ci < cinfo->num_components;
-       ci++, compptr++) {
+  for (ci = 0; ci < cinfo->num_components; ci++) {
+    compptr = &components[ci];
     rgroup = (compptr->v_samp_factor * compptr->_DCT_scaled_size) /
       cinfo->_min_DCT_scaled_size; /* height of a row group of component */
     /* Get space for pointer lists --- M+4 row groups in each list.
      * We alloc both pointer lists with one call to save a few cycles.
      */
-    xbuf = (_JSAMPARRAY)
-      (*cinfo->mem->alloc_small) ((j_common_ptr)cinfo, JPOOL_IMAGE,
-                                  2 * (rgroup * (M + 4)) * sizeof(_JSAMPROW));
-    xbuf += rgroup;             /* want one row group at negative offsets */
-    main_ptr->xbuffer[0][ci] = xbuf;
-    xbuf += rgroup * (M + 4);
-    main_ptr->xbuffer[1][ci] = xbuf;
+    xbuf = jdmainct_sarray_from_void
+      ((*jdmainct_mem(cinfo)->alloc_small) (jdmainct_common(cinfo), JPOOL_IMAGE,
+                             2 * (rgroup * (M + 4)) * sizeof(_JSAMPROW)),
+       (size_t)(2 * rgroup * (M + 4)));
+    xbuf = jdmainct_offset_rows(xbuf, rgroup);
+    jdmainct_xbuf_set(main_ptr, 0, ci, cinfo->num_components, xbuf);
+    xbuf = jdmainct_offset_rows(xbuf, rgroup * (M + 4));
+    jdmainct_xbuf_set(main_ptr, 1, ci, cinfo->num_components, xbuf);
   }
 }
 
@@ -179,35 +402,40 @@ make_funny_pointers(j_decompress_ptr cinfo)
  * This will be repeated at the beginning of each pass.
  */
 {
-  my_main_ptr main_ptr = (my_main_ptr)cinfo->main;
+  my_main_ptr main_ptr = jdmainct_main(cinfo->main);
   int ci, i, rgroup;
   int M = cinfo->_min_DCT_scaled_size;
   jpeg_component_info *compptr;
-  _JSAMPARRAY buf, xbuf0, xbuf1;
+  jdmainct_component_view components;
+  jdmainct_image_view buffers;
+  jdmainct_row_view buf, xbuf0, xbuf1;
 
-  for (ci = 0, compptr = cinfo->comp_info; ci < cinfo->num_components;
-       ci++, compptr++) {
+  components = jdmainct_components(cinfo);
+  buffers = jdmainct_images(main_ptr->buffer, (size_t)cinfo->num_components);
+  for (ci = 0; ci < cinfo->num_components; ci++) {
+    compptr = &components[ci];
     rgroup = (compptr->v_samp_factor * compptr->_DCT_scaled_size) /
       cinfo->_min_DCT_scaled_size; /* height of a row group of component */
-    xbuf0 = main_ptr->xbuffer[0][ci];
-    xbuf1 = main_ptr->xbuffer[1][ci];
+    xbuf0 = jdmainct_xbuf_view(main_ptr, 0, ci, cinfo->num_components, rgroup, M);
+    xbuf1 = jdmainct_xbuf_view(main_ptr, 1, ci, cinfo->num_components, rgroup, M);
     /* First copy the workspace pointers as-is */
-    buf = main_ptr->buffer[ci];
+    buf = jdmainct_rows(buffers[ci], (size_t)(rgroup * (M + 2)));
     for (i = 0; i < rgroup * (M + 2); i++) {
-      xbuf0[i] = xbuf1[i] = buf[i];
+      xbuf0[i + rgroup] = buf[i];
+      xbuf1[i + rgroup] = buf[i];
     }
     /* In the second list, put the last four row groups in swapped order */
     for (i = 0; i < rgroup * 2; i++) {
-      xbuf1[rgroup * (M - 2) + i] = buf[rgroup * M + i];
-      xbuf1[rgroup * M + i] = buf[rgroup * (M - 2) + i];
+      xbuf1[rgroup * (M - 1) + i] = buf[rgroup * M + i];
+      xbuf1[rgroup * (M + 1) + i] = buf[rgroup * (M - 2) + i];
     }
     /* The wraparound pointers at top and bottom will be filled later
      * (see set_wraparound_pointers, below).  Initially we want the "above"
      * pointers to duplicate the first actual data line.  This only needs
      * to happen in xbuffer[0].
-     */
+    */
     for (i = 0; i < rgroup; i++) {
-      xbuf0[i - rgroup] = xbuf0[0];
+      xbuf0[i] = xbuf0[rgroup];
     }
   }
 }
@@ -220,13 +448,16 @@ set_bottom_pointers(j_decompress_ptr cinfo)
  * Also sets rowgroups_avail to indicate number of nondummy row groups in row.
  */
 {
-  my_main_ptr main_ptr = (my_main_ptr)cinfo->main;
+  my_main_ptr main_ptr = jdmainct_main(cinfo->main);
   int ci, i, rgroup, iMCUheight, rows_left;
   jpeg_component_info *compptr;
-  _JSAMPARRAY xbuf;
+  jdmainct_component_view components;
+  jdmainct_row_view xbuf;
+  int M = cinfo->_min_DCT_scaled_size;
 
-  for (ci = 0, compptr = cinfo->comp_info; ci < cinfo->num_components;
-       ci++, compptr++) {
+  components = jdmainct_components(cinfo);
+  for (ci = 0; ci < cinfo->num_components; ci++) {
+    compptr = &components[ci];
     /* Count sample rows in one iMCU row and in one row group */
     iMCUheight = compptr->v_samp_factor * compptr->_DCT_scaled_size;
     rgroup = iMCUheight / cinfo->_min_DCT_scaled_size;
@@ -242,9 +473,10 @@ set_bottom_pointers(j_decompress_ptr cinfo)
     /* Duplicate the last real sample row rgroup*2 times; this pads out the
      * last partial rowgroup and ensures at least one full rowgroup of context.
      */
-    xbuf = main_ptr->xbuffer[main_ptr->whichptr][ci];
+    xbuf = jdmainct_xbuf_view(main_ptr, main_ptr->whichptr, ci,
+                              cinfo->num_components, rgroup, M);
     for (i = 0; i < rgroup * 2; i++) {
-      xbuf[rows_left + i] = xbuf[rows_left - 1];
+      xbuf[rows_left + i + rgroup] = xbuf[rows_left - 1 + rgroup];
     }
   }
 }
@@ -257,7 +489,7 @@ set_bottom_pointers(j_decompress_ptr cinfo)
 METHODDEF(void)
 start_pass_main(j_decompress_ptr cinfo, J_BUF_MODE pass_mode)
 {
-  my_main_ptr main_ptr = (my_main_ptr)cinfo->main;
+  my_main_ptr main_ptr = jdmainct_main(cinfo->main);
 
   switch (pass_mode) {
   case JBUF_PASS_THRU:
@@ -296,7 +528,7 @@ METHODDEF(void)
 process_data_simple_main(j_decompress_ptr cinfo, _JSAMPARRAY output_buf,
                          JDIMENSION *out_row_ctr, JDIMENSION out_rows_avail)
 {
-  my_main_ptr main_ptr = (my_main_ptr)cinfo->main;
+  my_main_ptr main_ptr = jdmainct_main(cinfo->main);
   JDIMENSION rowgroups_avail;
 
   /* Read input data if we haven't filled the main buffer yet */
@@ -335,12 +567,12 @@ METHODDEF(void)
 process_data_context_main(j_decompress_ptr cinfo, _JSAMPARRAY output_buf,
                           JDIMENSION *out_row_ctr, JDIMENSION out_rows_avail)
 {
-  my_main_ptr main_ptr = (my_main_ptr)cinfo->main;
+  my_main_ptr main_ptr = jdmainct_main(cinfo->main);
 
   /* Read input data if we haven't filled the main buffer yet */
   if (!main_ptr->buffer_full) {
     if (!(*cinfo->coef->_decompress_data) (cinfo,
-                                           main_ptr->xbuffer[main_ptr->whichptr]))
+                                           jdmainct_ximage(main_ptr, main_ptr->whichptr)))
       return;                   /* suspension forced, can do nothing more */
     main_ptr->buffer_full = TRUE;       /* OK, we have an iMCU row to work with */
     main_ptr->iMCU_row_ctr++;   /* count rows received */
@@ -355,7 +587,7 @@ process_data_context_main(j_decompress_ptr cinfo, _JSAMPARRAY output_buf,
   case CTX_POSTPONED_ROW:
     /* Call postprocessor using previously set pointers for postponed row */
     (*cinfo->post->_post_process_data) (cinfo,
-                                        main_ptr->xbuffer[main_ptr->whichptr],
+                                        jdmainct_ximage(main_ptr, main_ptr->whichptr),
                                         &main_ptr->rowgroup_ctr,
                                         main_ptr->rowgroups_avail, output_buf,
                                         out_row_ctr, out_rows_avail);
@@ -379,7 +611,7 @@ process_data_context_main(j_decompress_ptr cinfo, _JSAMPARRAY output_buf,
   case CTX_PROCESS_IMCU:
     /* Call postprocessor using previously set pointers */
     (*cinfo->post->_post_process_data) (cinfo,
-                                        main_ptr->xbuffer[main_ptr->whichptr],
+                                        jdmainct_ximage(main_ptr, main_ptr->whichptr),
                                         &main_ptr->rowgroup_ctr,
                                         main_ptr->rowgroups_avail, output_buf,
                                         out_row_ctr, out_rows_avail);
@@ -430,6 +662,7 @@ _jinit_d_main_controller(j_decompress_ptr cinfo, boolean need_full_buffer)
   my_main_ptr main_ptr;
   int ci, rgroup, ngroups;
   jpeg_component_info *compptr;
+  jdmainct_component_view components;
 
 #ifdef D_LOSSLESS_SUPPORTED
   if (cinfo->master->lossless) {
@@ -447,11 +680,11 @@ _jinit_d_main_controller(j_decompress_ptr cinfo, boolean need_full_buffer)
       ERREXIT1(cinfo, JERR_BAD_PRECISION, cinfo->data_precision);
   }
 
-  main_ptr = (my_main_ptr)
-    (*cinfo->mem->alloc_small) ((j_common_ptr)cinfo, JPOOL_IMAGE,
-                                sizeof(my_main_controller));
+  main_ptr = jdmainct_main_from_void
+    ((*jdmainct_mem(cinfo)->alloc_small) (jdmainct_common(cinfo), JPOOL_IMAGE,
+                                           sizeof(my_main_controller)));
   memset(main_ptr, 0, sizeof(my_main_controller));
-  cinfo->main = (struct jpeg_d_main_controller *)main_ptr;
+  cinfo->main = &main_ptr->pub;
   main_ptr->pub.start_pass = start_pass_main;
 
   if (need_full_buffer)         /* shouldn't happen */
@@ -469,14 +702,16 @@ _jinit_d_main_controller(j_decompress_ptr cinfo, boolean need_full_buffer)
     ngroups = cinfo->_min_DCT_scaled_size;
   }
 
-  for (ci = 0, compptr = cinfo->comp_info; ci < cinfo->num_components;
-       ci++, compptr++) {
+  components = jdmainct_components(cinfo);
+  for (ci = 0; ci < cinfo->num_components; ci++) {
+    compptr = &components[ci];
     rgroup = (compptr->v_samp_factor * compptr->_DCT_scaled_size) /
       cinfo->_min_DCT_scaled_size; /* height of a row group of component */
-    main_ptr->buffer[ci] = (_JSAMPARRAY)(*cinfo->mem->alloc_sarray)
-                        ((j_common_ptr)cinfo, JPOOL_IMAGE,
-                         compptr->width_in_blocks * compptr->_DCT_scaled_size,
-                         (JDIMENSION)(rgroup * ngroups));
+    main_ptr->buffer[ci] = jdmainct_sarray_from_sarray
+      ((*jdmainct_mem(cinfo)->alloc_sarray)
+       (jdmainct_common(cinfo), JPOOL_IMAGE,
+        compptr->width_in_blocks * compptr->_DCT_scaled_size,
+        (JDIMENSION)(rgroup * ngroups)), (size_t)(rgroup * ngroups));
   }
 }
 

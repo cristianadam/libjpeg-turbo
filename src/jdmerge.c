@@ -42,7 +42,7 @@
 #include "jpeglib.h"
 #include "jpegapicomp.h"
 #include "jdmerge.h"
-#ifdef WITH_SIMD
+#if J_SIMD_ENABLED
 #include "../simd/jsimd.h"
 #endif
 #ifdef WITH_PROFILE
@@ -50,6 +50,109 @@
 #endif
 
 #ifdef UPSAMPLE_MERGING_SUPPORTED
+
+/* The common record is the ABI prefix of jpeg_decompress_struct. */
+J_UNSAFE static INLINE j_common_ptr
+jdmerge_common(j_decompress_ptr cinfo)
+{
+  return (j_common_ptr)cinfo;
+}
+
+#undef ERREXIT
+#define ERREXIT(cinfo, code) \
+  ((cinfo)->err->msg_code = (code), \
+   (*(cinfo)->err->error_exit) (jdmerge_common(cinfo)))
+#undef ERREXIT1
+#define ERREXIT1(cinfo, code, p1) \
+  ((cinfo)->err->msg_code = (code), \
+   (cinfo)->err->msg_parm.i[0] = (p1), \
+   (*(cinfo)->err->error_exit) (jdmerge_common(cinfo)))
+
+#ifdef __SAFE_C__
+typedef _JSAMPROW * __bidi_indexable jdmerge_rows_view;
+typedef _JSAMPARRAY * __bidi_indexable jdmerge_planes_view;
+typedef _JSAMPLE * __bidi_indexable jdmerge_samples_view;
+typedef void * __bidi_indexable jdmerge_bytes_view;
+typedef int * __bidi_indexable jdmerge_int_view;
+typedef JLONG * __bidi_indexable jdmerge_long_view;
+#else
+typedef _JSAMPROW *jdmerge_rows_view;
+typedef _JSAMPARRAY *jdmerge_planes_view;
+typedef _JSAMPLE *jdmerge_samples_view;
+typedef void *jdmerge_bytes_view;
+typedef int *jdmerge_int_view;
+typedef JLONG *jdmerge_long_view;
+#endif
+
+J_UNSAFE static INLINE my_merged_upsample_ptr
+jdmerge_upsample(j_decompress_ptr cinfo)
+{
+  return (my_merged_upsample_ptr)cinfo->upsample;
+}
+
+/* The reverse cast restores the public ABI-prefix pointer. */
+J_UNSAFE static INLINE struct jpeg_upsampler *
+jdmerge_pub(my_merged_upsample_ptr upsample)
+{
+  return (struct jpeg_upsampler *)upsample;
+}
+
+/* Allocator results contain no pointers except the private ABI prefix. */
+J_UNSAFE static INLINE my_merged_upsample_ptr
+jdmerge_upsample_from_void(void *p)
+{
+  return (my_merged_upsample_ptr)p;
+}
+
+/* Table elements are scalar; callers forge their actual extents. */
+J_UNSAFE static INLINE int *
+jdmerge_int_from_void(void *p)
+{
+  return (int *)p;
+}
+
+/* Table elements are scalar; callers forge their actual extents. */
+J_UNSAFE static INLINE JLONG *
+jdmerge_long_from_void(void *p)
+{
+  return (JLONG *)p;
+}
+
+/* The nullable allocator result is also used for the empty spare-row state. */
+J_UNSAFE static INLINE _JSAMPROW
+jdmerge_row_from_void(void * J_NULLABLE p)
+{
+  return (_JSAMPROW)p;
+}
+
+LOCAL(void *)
+jdmerge_alloc(j_decompress_ptr cinfo, size_t size)
+{
+  if (cinfo->mem == NULL)
+    J_SAFE_ABORT();
+  return (*cinfo->mem->alloc_small) (jdmerge_common(cinfo), JPOOL_IMAGE,
+                                     size);
+}
+
+LOCAL(void *)
+jdmerge_alloc_large(j_decompress_ptr cinfo, size_t size)
+{
+  if (cinfo->mem == NULL)
+    J_SAFE_ABORT();
+  return (*cinfo->mem->alloc_large) (jdmerge_common(cinfo), JPOOL_IMAGE,
+                                     size);
+}
+
+/* sample_range_limit points one negative-prefix table into its allocation. */
+J_UNSAFE static INLINE _JSAMPLE *
+jdmerge_range_base(j_decompress_ptr cinfo)
+{
+  intptr_t address = (intptr_t)cinfo->sample_range_limit -
+    (intptr_t)(_MAXJSAMPLE + 1) * sizeof(_JSAMPLE);
+  return J_FORGE_SINGLE(_JSAMPLE *, (void *)address);
+}
+
+#define JD_MERGE_RANGE(i) range_limit[(i) + (_MAXJSAMPLE + 1)]
 
 
 #define SCALEBITS       16      /* speediest right-shift on some machines */
@@ -166,38 +269,48 @@
 LOCAL(void)
 build_ycc_rgb_table(j_decompress_ptr cinfo)
 {
-  my_merged_upsample_ptr upsample = (my_merged_upsample_ptr)cinfo->upsample;
+  my_merged_upsample_ptr upsample = jdmerge_upsample(cinfo);
   int i;
   JLONG x;
+  int *Cr_r_tab, *Cb_b_tab;
+  JLONG *Cr_g_tab, *Cb_g_tab;
+  jdmerge_int_view Cr_r_view, Cb_b_view;
+  jdmerge_long_view Cr_g_view, Cb_g_view;
   SHIFT_TEMPS
 
-  upsample->Cr_r_tab = (int *)
-    (*cinfo->mem->alloc_small) ((j_common_ptr)cinfo, JPOOL_IMAGE,
-                                (_MAXJSAMPLE + 1) * sizeof(int));
-  upsample->Cb_b_tab = (int *)
-    (*cinfo->mem->alloc_small) ((j_common_ptr)cinfo, JPOOL_IMAGE,
-                                (_MAXJSAMPLE + 1) * sizeof(int));
-  upsample->Cr_g_tab = (JLONG *)
-    (*cinfo->mem->alloc_small) ((j_common_ptr)cinfo, JPOOL_IMAGE,
-                                (_MAXJSAMPLE + 1) * sizeof(JLONG));
-  upsample->Cb_g_tab = (JLONG *)
-    (*cinfo->mem->alloc_small) ((j_common_ptr)cinfo, JPOOL_IMAGE,
-                                (_MAXJSAMPLE + 1) * sizeof(JLONG));
+  Cr_r_tab = jdmerge_int_from_void
+    (jdmerge_alloc(cinfo, (_MAXJSAMPLE + 1) * sizeof(int)));
+  Cb_b_tab = jdmerge_int_from_void
+    (jdmerge_alloc(cinfo, (_MAXJSAMPLE + 1) * sizeof(int)));
+  Cr_g_tab = jdmerge_long_from_void
+    (jdmerge_alloc(cinfo, (_MAXJSAMPLE + 1) * sizeof(JLONG)));
+  Cb_g_tab = jdmerge_long_from_void
+    (jdmerge_alloc(cinfo, (_MAXJSAMPLE + 1) * sizeof(JLONG)));
+  upsample->Cr_r_tab = Cr_r_tab;
+  upsample->Cb_b_tab = Cb_b_tab;
+  upsample->Cr_g_tab = Cr_g_tab;
+  upsample->Cb_g_tab = Cb_g_tab;
+  J_UNSAFE_BEGIN
+  Cr_r_view = J_FORGE_BIDI(int *, Cr_r_tab, _MAXJSAMPLE + 1);
+  Cb_b_view = J_FORGE_BIDI(int *, Cb_b_tab, _MAXJSAMPLE + 1);
+  Cr_g_view = J_FORGE_BIDI(JLONG *, Cr_g_tab, _MAXJSAMPLE + 1);
+  Cb_g_view = J_FORGE_BIDI(JLONG *, Cb_g_tab, _MAXJSAMPLE + 1);
+  J_UNSAFE_END;
 
   for (i = 0, x = -_CENTERJSAMPLE; i <= _MAXJSAMPLE; i++, x++) {
     /* i is the actual input pixel value, in the range 0.._MAXJSAMPLE */
     /* The Cb or Cr value we are thinking of is x = i - _CENTERJSAMPLE */
     /* Cr=>R value is nearest int to 1.40200 * x */
-    upsample->Cr_r_tab[i] = (int)
+    Cr_r_view[i] = (int)
                     RIGHT_SHIFT(FIX(1.40200) * x + ONE_HALF, SCALEBITS);
     /* Cb=>B value is nearest int to 1.77200 * x */
-    upsample->Cb_b_tab[i] = (int)
+    Cb_b_view[i] = (int)
                     RIGHT_SHIFT(FIX(1.77200) * x + ONE_HALF, SCALEBITS);
     /* Cr=>G value is scaled-up -0.71414 * x */
-    upsample->Cr_g_tab[i] = (-FIX(0.71414)) * x;
+    Cr_g_view[i] = (-FIX(0.71414)) * x;
     /* Cb=>G value is scaled-up -0.34414 * x */
     /* We also add in ONE_HALF so that need not do it in inner loop */
-    upsample->Cb_g_tab[i] = (-FIX(0.34414)) * x + ONE_HALF;
+    Cb_g_view[i] = (-FIX(0.34414)) * x + ONE_HALF;
   }
 }
 
@@ -209,7 +322,7 @@ build_ycc_rgb_table(j_decompress_ptr cinfo)
 METHODDEF(void)
 start_pass_merged_upsample(j_decompress_ptr cinfo)
 {
-  my_merged_upsample_ptr upsample = (my_merged_upsample_ptr)cinfo->upsample;
+  my_merged_upsample_ptr upsample = jdmerge_upsample(cinfo);
 
   /* Mark the spare buffer empty */
   upsample->spare_full = FALSE;
@@ -231,17 +344,30 @@ merged_2v_upsample(j_decompress_ptr cinfo, _JSAMPIMAGE input_buf,
                    JDIMENSION *out_row_ctr, JDIMENSION out_rows_avail)
 /* 2:1 vertical sampling case: may need a spare row. */
 {
-  my_merged_upsample_ptr upsample = (my_merged_upsample_ptr)cinfo->upsample;
+  my_merged_upsample_ptr upsample = jdmerge_upsample(cinfo);
   _JSAMPROW work_ptrs[2];
+  jdmerge_rows_view output_rows;
+  jdmerge_samples_view spare_view, output_view;
   JDIMENSION num_rows;          /* number of rows returned to caller */
+  JDIMENSION size, i;
+
+  if (out_rows_avail == 0)
+    return;
+  J_UNSAFE_BEGIN
+  output_rows = J_FORGE_BIDI(_JSAMPROW *, output_buf, out_rows_avail);
+  J_UNSAFE_END;
 
   if (upsample->spare_full) {
     /* If we have a spare row saved from a previous cycle, just return it. */
-    JDIMENSION size = upsample->out_row_width;
+    size = upsample->out_row_width;
     if (cinfo->out_color_space == JCS_RGB565)
       size = cinfo->output_width * 2;
-    _jcopy_sample_rows(&upsample->spare_row, 0, output_buf + *out_row_ctr, 0,
-                       1, size);
+    J_UNSAFE_BEGIN
+    spare_view = J_FORGE_BIDI(_JSAMPLE *, upsample->spare_row, size);
+    output_view = J_FORGE_BIDI(_JSAMPLE *, output_rows[*out_row_ctr], size);
+    J_UNSAFE_END;
+    for (i = 0; i < size; i++)
+      output_view[i] = spare_view[i];
     num_rows = 1;
     upsample->spare_full = FALSE;
   } else {
@@ -255,9 +381,9 @@ merged_2v_upsample(j_decompress_ptr cinfo, _JSAMPIMAGE input_buf,
     if (num_rows > out_rows_avail)
       num_rows = out_rows_avail;
     /* Create output pointer array for upsampler. */
-    work_ptrs[0] = output_buf[*out_row_ctr];
+    work_ptrs[0] = output_rows[*out_row_ctr];
     if (num_rows > 1) {
-      work_ptrs[1] = output_buf[*out_row_ctr + 1];
+      work_ptrs[1] = output_rows[*out_row_ctr + 1];
     } else {
       work_ptrs[1] = upsample->spare_row;
       upsample->spare_full = TRUE;
@@ -290,14 +416,21 @@ merged_1v_upsample(j_decompress_ptr cinfo, _JSAMPIMAGE input_buf,
                    JDIMENSION *out_row_ctr, JDIMENSION out_rows_avail)
 /* 1:1 vertical sampling case: much easier, never need a spare row. */
 {
-  my_merged_upsample_ptr upsample = (my_merged_upsample_ptr)cinfo->upsample;
+  my_merged_upsample_ptr upsample = jdmerge_upsample(cinfo);
+  jdmerge_rows_view output_rows;
+
+  if (out_rows_avail == 0)
+    return;
+  J_UNSAFE_BEGIN
+  output_rows = J_FORGE_BIDI(_JSAMPROW *, output_buf, out_rows_avail);
+  J_UNSAFE_END;
 
   /* Just do the upsampling. */
 #ifdef WITH_PROFILE
   cinfo->master->start = getTime();
 #endif
   (*upsample->upmethod) (cinfo, input_buf, *in_row_group_ctr,
-                         output_buf + *out_row_ctr);
+                         &output_rows[*out_row_ctr]);
 #ifdef WITH_PROFILE
   cinfo->master->merged_upsample_elapsed += getTime() - cinfo->master->start;
   cinfo->master->merged_upsample_mpixels +=
@@ -359,6 +492,27 @@ static const JLONG dither_matrix[4] = {
   0x030B0109,
   0x0F070D05
 };
+
+/* Merged RGB565 output is byte-packed and can be unaligned.  The caller
+ * reserves two or four bytes at each write; memcpy preserves the original
+ * native-endian representation without typed pointer casts. */
+J_UNSAFE static INLINE void
+jdmerge_write_565(_JSAMPLE *p, JLONG pixels)
+{
+  INT16 value = (INT16)pixels;
+  jdmerge_bytes_view view;
+  view = J_FORGE_BYTES(void *, (void *)p, sizeof(value));
+  memcpy(view, &value, sizeof(value));
+}
+
+J_UNSAFE static INLINE void
+jdmerge_write_565_pair(_JSAMPLE *p, JLONG pixels)
+{
+  int value = (int)pixels;
+  jdmerge_bytes_view view;
+  view = J_FORGE_BYTES(void *, (void *)p, sizeof(value));
+  memcpy(view, &value, sizeof(value));
+}
 
 
 /* Include inline routines for RGB565 conversion */
@@ -473,10 +627,9 @@ _jinit_merged_upsampler(j_decompress_ptr cinfo)
   if (cinfo->data_precision != BITS_IN_JSAMPLE)
     ERREXIT1(cinfo, JERR_BAD_PRECISION, cinfo->data_precision);
 
-  upsample = (my_merged_upsample_ptr)
-    (*cinfo->mem->alloc_small) ((j_common_ptr)cinfo, JPOOL_IMAGE,
-                                sizeof(my_merged_upsampler));
-  cinfo->upsample = (struct jpeg_upsampler *)upsample;
+  upsample = jdmerge_upsample_from_void
+    (jdmerge_alloc(cinfo, sizeof(my_merged_upsampler)));
+  cinfo->upsample = jdmerge_pub(upsample);
   upsample->pub.start_pass = start_pass_merged_upsample;
   upsample->pub.need_context_rows = FALSE;
 
@@ -513,7 +666,7 @@ _jinit_merged_upsampler(j_decompress_ptr cinfo)
         cinfo->_min_DCT_h_scaled_size % 2 == 1 &&
         cinfo->_min_DCT_v_scaled_size % 2 == 1)
       upsample->pub.need_context_rows = TRUE;
-#ifdef WITH_SIMD
+#if J_SIMD_ENABLED
     if (jsimd_set_h2v2_merged_upsample(cinfo))
       upsample->upmethod = jsimd_h2v2_merged_upsample;
     else
@@ -554,12 +707,12 @@ _jinit_merged_upsampler(j_decompress_ptr cinfo)
       }
     }
     /* Allocate a spare row buffer */
-    upsample->spare_row = (_JSAMPROW)
-      (*cinfo->mem->alloc_large) ((j_common_ptr)cinfo, JPOOL_IMAGE,
-                (size_t)(upsample->out_row_width * sizeof(_JSAMPLE)));
+    upsample->spare_row = jdmerge_row_from_void
+      (jdmerge_alloc_large(cinfo,
+        (size_t)(upsample->out_row_width * sizeof(_JSAMPLE))));
   } else {
     upsample->pub._upsample = merged_1v_upsample;
-#ifdef WITH_SIMD
+#if J_SIMD_ENABLED
     if (jsimd_set_h2v1_merged_upsample(cinfo))
       upsample->upmethod = jsimd_h2v1_merged_upsample;
     else
@@ -600,7 +753,7 @@ _jinit_merged_upsampler(j_decompress_ptr cinfo)
       }
     }
     /* No spare row needed */
-    upsample->spare_row = NULL;
+    upsample->spare_row = jdmerge_row_from_void(NULL);
   }
 
   build_ycc_rgb_table(cinfo);
